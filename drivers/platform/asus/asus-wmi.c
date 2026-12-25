@@ -103,6 +103,7 @@ module_param(fnlock_default, bool, 0444);
 #define ASUS_THROTTLE_THERMAL_POLICY_DEFAULT_VIVO	0
 #define ASUS_THROTTLE_THERMAL_POLICY_SILENT_VIVO	1
 #define ASUS_THROTTLE_THERMAL_POLICY_OVERBOOST_VIVO	2
+#define ASUS_THROTTLE_THERMAL_POLICY_FULLSPEED_VIVO	3
 
 #define PLATFORM_PROFILE_MAX 2
 
@@ -3187,6 +3188,34 @@ static ssize_t pwm1_enable_show(struct device *dev,
 	return sysfs_emit(buf, "%d\n", asus->fan_pwm_mode);
 }
 
+static int throttle_thermal_policy_write(struct asus_wmi *asus);
+
+static int vivo_fullspeed_write(struct asus_wmi *asus)
+{
+	u32 result;
+	int err;
+
+	/*
+	 * Vivobook firmware returns 0 rather than 1, so ignore retval as in
+	 * throttle_thermal_policy_write() and verify via DSTS read-back.
+	 */
+	err = asus_wmi_set_devstate(asus->throttle_thermal_policy_dev,
+				    ASUS_THROTTLE_THERMAL_POLICY_FULLSPEED_VIVO,
+				    NULL);
+	if (err)
+		return err;
+
+	err = asus_wmi_get_devstate(asus, asus->throttle_thermal_policy_dev,
+				    &result);
+	if (err)
+		return err;
+
+	if ((result & 0xff) != ASUS_THROTTLE_THERMAL_POLICY_FULLSPEED_VIVO)
+		return -EIO;
+
+	return 0;
+}
+
 static ssize_t pwm1_enable_store(struct device *dev,
 						  struct device_attribute *attr,
 						  const char *buf, size_t count)
@@ -3216,11 +3245,21 @@ static ssize_t pwm1_enable_store(struct device *dev,
 
 		ret = asus_wmi_set_devstate(ASUS_WMI_DEVID_CPU_FAN_CTRL,
 					    value, &retval);
-		if (ret)
-			return ret;
-
-		if (retval != 1)
-			return -EIO;
+		if (ret == -ENODEV &&
+		    asus->throttle_thermal_policy_dev ==
+		    ASUS_WMI_DEVID_THROTTLE_THERMAL_POLICY_VIVO) {
+			if (state == ASUS_FAN_CTRL_FULLSPEED)
+				ret = vivo_fullspeed_write(asus);
+			else
+				ret = throttle_thermal_policy_write(asus);
+			if (ret)
+				return ret;
+		} else {
+			if (ret)
+				return ret;
+			if (retval != 1)
+				return -EIO;
+		}
 	} else if (asus->fan_type == FAN_TYPE_AGFN) {
 		switch (state) {
 		case ASUS_FAN_CTRL_MANUAL:
@@ -4237,6 +4276,9 @@ static int throttle_thermal_policy_write(struct asus_wmi *asus)
 		asus->custom_fan_curves[FAN_CURVE_DEV_GPU].enabled = false;
 	if (asus->mid_fan_curve_available)
 		asus->custom_fan_curves[FAN_CURVE_DEV_MID].enabled = false;
+
+	if (asus->fan_pwm_mode == ASUS_FAN_CTRL_FULLSPEED)
+		asus->fan_pwm_mode = ASUS_FAN_CTRL_AUTO;
 
 	return 0;
 }
