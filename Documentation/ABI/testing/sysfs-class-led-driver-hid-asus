@@ -24,3 +24,22 @@ Description:	ASUS Aura keyboard and chassis lightbar Dynamic Lighting nodes.
 		protocol bytes follow the keyboard ``power_states`` bits. The
 		lightbar node is absent when the device has no chassis
 		lightbar.
+
+What:		/sys/class/leds/asus::slash/
+Date:		November 2026
+Contact:	Marco Scardovi <scardracs@disroot.org>
+Contact:	Denis Benato <denis.benato@linux.dev>
+Description:	ASUS ROG Slash Dynamic Lighting node. ``effect`` selects Slash
+		modes (Static, Bounce, ...); ``effect_index`` lists them
+		(read-only).
+		``speed`` maps the former Slash interval (0-5). ``enabled``
+		gates on/off via the Slash options packet; ``brightness`` is
+		the firmware intensity (0-255) and does not gate the bar.
+		``power_states`` supports boot/sleep/shutdown persistence
+		(protocol 0xd3 a0/a1/a4). Lid-closed and battery triggers are
+		not exposed through Dynamic Lighting power_states. On Aura
+		keyboards Slash uses feature report 0x5e. USB ID 0x193b is
+		shared with AniMe Matrix; the driver claims it for Slash only
+		when feature report 0x5e size and DMI board discrimination
+		select Slash rather than AniMe. The node is gated on
+		CONFIG_LEDS_CLASS_DYNAMIC.

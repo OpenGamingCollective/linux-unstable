@@ -66,6 +66,15 @@ MODULE_DESCRIPTION("Asus HID Keyboard and TouchPad");
 
 #define AURA_FEATURE_REPORT_SIZE	64
 #define ASUS_AURA_MAX_EFFECTS		13
+#define ASUS_SLASH_MAX_EFFECTS		16
+#define ASUS_SLASH_INTERVAL_MAX		5
+#define ASUS_ANIME_PACKET_SIZE		640
+
+enum asus_pid_193b_kind {
+	ASUS_PID_193B_NONE = 0,
+	ASUS_PID_193B_SLASH,
+	ASUS_PID_193B_ANIME,
+};
 
 #define AURA_CMD_PROBE			0x05
 #define AURA_CMD_RUN_MODE		0x9e
@@ -340,12 +349,15 @@ struct asus_drvdata {
 	u32 lb_power_states;
 	struct led_classdev_dynamic dldev_kbd;
 	struct led_classdev_dynamic dldev_lightbar;
+	struct led_classdev_dynamic dldev_slash;
 	struct dl_rgb kbd_palette[2];
 	struct dl_rgb lightbar_palette[2];
 	const char *effects_kbd[ASUS_AURA_MAX_EFFECTS];
 	const char *effects_lightbar[ASUS_AURA_MAX_EFFECTS];
+	const char *effects_slash[ASUS_SLASH_MAX_EFFECTS];
 	bool has_dldev_kbd;
 	bool has_dldev_lightbar;
+	bool has_dldev_slash;
 	bool kbd_effect_set;
 	bool lightbar_effect_set;
 	bool boot_effect_valid;
@@ -1786,6 +1798,9 @@ static bool asus_is_lamparray_interface(struct hid_device *hdev);
 static void asus_lamparray_unbind_from_owners(struct hid_device *la_hdev);
 static void asus_lamparray_release_unlocked(struct asus_drvdata *drvdata);
 static void asus_lamparray_free_unlocked(struct asus_drvdata *drvdata);
+static enum asus_pid_193b_kind asus_classify_pid_193b(struct hid_device *hdev);
+static int asus_init_slash(struct hid_device *hdev);
+static void asus_slash_restore(struct asus_drvdata *drvdata);
 #else /* !IS_REACHABLE(CONFIG_LEDS_CLASS_DYNAMIC) */
 
 static inline bool asus_dynamic_lighting_supported(struct hid_device *hdev,
@@ -1812,6 +1827,16 @@ static inline bool asus_is_lamparray_interface(struct hid_device *hdev)
 	return false;
 }
 
+static inline int asus_init_slash(struct hid_device *hdev)
+{
+	return 0;
+}
+
+static inline enum asus_pid_193b_kind asus_classify_pid_193b(struct hid_device *hdev)
+{
+	return ASUS_PID_193B_NONE;
+}
+
 #endif /* IS_REACHABLE(CONFIG_LEDS_CLASS_DYNAMIC) */
 
 static int __maybe_unused asus_resume(struct hid_device *hdev)
@@ -1822,6 +1847,7 @@ static int __maybe_unused asus_resume(struct hid_device *hdev)
 	asus_retry_dynamic_lighting(hdev);
 	if (drvdata->has_dldev_kbd || drvdata->has_dldev_lightbar)
 		asus_aura_restore(drvdata);
+	asus_slash_restore(drvdata);
 #endif
 
 	/*
@@ -1846,6 +1872,7 @@ static int __maybe_unused asus_reset_resume(struct hid_device *hdev)
 	asus_retry_dynamic_lighting(hdev);
 	if (drvdata->has_dldev_kbd || drvdata->has_dldev_lightbar)
 		asus_aura_restore(drvdata);
+	asus_slash_restore(drvdata);
 #endif
 
 	if (drvdata->tp)
@@ -1954,6 +1981,22 @@ static int asus_probe(struct hid_device *hdev, const struct hid_device_id *id)
 		return ret;
 	}
 
+	/*
+	 * USB 0x193b is shared by Slash and AniMe Matrix. LampArray siblings
+	 * bind as usual. Claim Slash only; refuse AniMe and ambiguous
+	 * interfaces (AniMe support is added in the next commit).
+	 */
+	if (hdev->product == USB_DEVICE_ID_ASUSTEK_ROG_SLASH &&
+	    !asus_is_lamparray_interface(hdev)) {
+		enum asus_pid_193b_kind kind = asus_classify_pid_193b(hdev);
+
+		if (kind != ASUS_PID_193B_SLASH) {
+			hid_dbg(hdev,
+				"Skipping 0x193b (not Slash; kind=%d)\n", kind);
+			return -ENODEV;
+		}
+	}
+
 	/* Check for vendor for RGB init and handle generic devices properly. */
 	rep_enum = &hdev->report_enum[HID_INPUT_REPORT];
 	list_for_each_entry(rep, &rep_enum->report_list, list) {
@@ -2034,6 +2077,12 @@ static int asus_probe(struct hid_device *hdev, const struct hid_device_id *id)
 		if (ret < 0)
 			hid_warn(hdev,
 				 "Failed to initialize dynamic lighting: %d\n",
+				 ret);
+
+		ret = asus_init_slash(hdev);
+		if (ret < 0)
+			hid_warn(hdev,
+				 "Failed to initialize Slash lighting: %d\n",
 				 ret);
 	}
 
@@ -2261,6 +2310,9 @@ static const struct hid_device_id asus_devices[] = {
 	  QUIRK_USE_KBD_BACKLIGHT | QUIRK_ROG_NKEY_KEYBOARD },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_ASUSTEK,
 	    USB_DEVICE_ID_ASUSTEK_ROG_NKEY_KEYBOARD),
+	  QUIRK_USE_KBD_BACKLIGHT | QUIRK_ROG_NKEY_KEYBOARD },
+	{ HID_USB_DEVICE(USB_VENDOR_ID_ASUSTEK,
+	    USB_DEVICE_ID_ASUSTEK_ROG_SLASH),
 	  QUIRK_USE_KBD_BACKLIGHT | QUIRK_ROG_NKEY_KEYBOARD },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_ASUSTEK,
 	    USB_DEVICE_ID_ASUSTEK_ROG_NKEY_KEYBOARD2),
@@ -4426,6 +4478,440 @@ static int asus_init_dynamic_lighting(struct hid_device *hdev)
 	return 0;
 }
 
+static const struct dmi_system_id asus_anime_dmi_table[] = {
+	{ .matches = { DMI_MATCH(DMI_BOARD_NAME, "GA401I") } },
+	{ .matches = { DMI_MATCH(DMI_BOARD_NAME, "GA401Q") } },
+	{ .matches = { DMI_MATCH(DMI_BOARD_NAME, "GA402R") } },
+	{ .matches = { DMI_MATCH(DMI_BOARD_NAME, "GA402X") } },
+	{ .matches = { DMI_MATCH(DMI_BOARD_NAME, "GA402N") } },
+	{ .matches = { DMI_MATCH(DMI_BOARD_NAME, "GU604V") } },
+	{ .matches = { DMI_MATCH(DMI_BOARD_NAME, "G635L") } },
+	{ .matches = { DMI_MATCH(DMI_BOARD_NAME, "G835L") } },
+	{ }
+};
+
+static const struct dmi_system_id asus_slash_dmi_table[] = {
+	{ .matches = { DMI_MATCH(DMI_BOARD_NAME, "G614") } },
+	{ }
+};
+
+static bool asus_dmi_is_anime_board(void)
+{
+	return !!dmi_first_match(asus_anime_dmi_table);
+}
+
+/*
+ * Boards that ship a standalone Slash MCU on 0x193b and never AniMe.
+ * Keep this list conservative: unknown boards return -ENODEV
+ * when report size alone cannot decide.
+ */
+static bool asus_dmi_is_slash_only_board(void)
+{
+	return !!dmi_first_match(asus_slash_dmi_table);
+}
+
+/*
+ * USB 0x193b is shared by Slash and AniMe Matrix. Discriminate in order:
+ * 1) feature report 0x5e size (AniMe ~640 B, Slash Aura-sized)
+ * 2) known DMI boards when size is ambiguous
+ * 3) otherwise refuse to guess (-ENODEV / NONE)
+ */
+static enum asus_pid_193b_kind asus_classify_pid_193b(struct hid_device *hdev)
+{
+	bool anime_dmi = asus_dmi_is_anime_board();
+	bool slash_dmi = asus_dmi_is_slash_only_board();
+	size_t len_5e;
+
+	if (hdev->product != USB_DEVICE_ID_ASUSTEK_ROG_SLASH)
+		return ASUS_PID_193B_NONE;
+
+	len_5e = asus_feature_report_len(hdev, FEATURE_KBD_LED_REPORT_ID2);
+
+	if (len_5e >= ASUS_ANIME_PACKET_SIZE)
+		return ASUS_PID_193B_ANIME;
+
+	if (len_5e > 0 && len_5e < ASUS_ANIME_PACKET_SIZE) {
+		if (anime_dmi)
+			return ASUS_PID_193B_NONE;
+		return ASUS_PID_193B_SLASH;
+	}
+
+	/* No usable 0x5e length: Slash may talk on 0x5d only. */
+	if (asus_has_report_id(hdev, FEATURE_KBD_LED_REPORT_ID1)) {
+		if (anime_dmi)
+			return ASUS_PID_193B_NONE;
+		return ASUS_PID_193B_SLASH;
+	}
+
+	if (anime_dmi)
+		return ASUS_PID_193B_ANIME;
+	if (slash_dmi)
+		return ASUS_PID_193B_SLASH;
+
+	return ASUS_PID_193B_NONE;
+}
+
+/*
+ * Slash on Aura keyboards exposes report 0x5e. Standalone Slash MCU reuses
+ * USB 0x193b and is accepted only when classify_pid_193b says SLASH.
+ */
+static bool asus_device_has_slash(struct hid_device *hdev)
+{
+	if (hdev->product == USB_DEVICE_ID_ASUSTEK_ROG_SLASH)
+		return asus_classify_pid_193b(hdev) == ASUS_PID_193B_SLASH;
+
+	/*
+	 * Older N-Key Aura keyboards (e.g. 0x1866) expose report 0x5e as a
+	 * second Aura endpoint without Slash hardware; restrict the fallback
+	 * to ROG_NKEY_KEYBOARD2.
+	 */
+	return hdev->product == USB_DEVICE_ID_ASUSTEK_ROG_NKEY_KEYBOARD2 &&
+	       asus_has_report_id(hdev, FEATURE_KBD_LED_REPORT_ID2);
+}
+
+static const struct asus_slash_mode {
+	const char *name;
+	u8 mode;
+} asus_slash_modes[] = {
+	{ "Static", 0x06 },
+	{ "Bounce", 0x10 },
+	{ "Slash", 0x12 },
+	{ "Loading", 0x13 },
+	{ "BitStream", 0x1d },
+	{ "Transmission", 0x1a },
+	{ "Flow", 0x19 },
+	{ "Flux", 0x25 },
+	{ "Phantom", 0x24 },
+	{ "Spectrum", 0x26 },
+	{ "Hazard", 0x32 },
+	{ "Interfacing", 0x33 },
+	{ "Ramp", 0x34 },
+	{ "GameOver", 0x42 },
+	{ "Start", 0x43 },
+	{ "Buzzer", 0x44 },
+};
+
+static inline u8 asus_slash_report_id(struct asus_drvdata *drvdata)
+{
+	if (asus_has_report_id(drvdata->hdev, FEATURE_KBD_LED_REPORT_ID2))
+		return FEATURE_KBD_LED_REPORT_ID2;
+	return FEATURE_KBD_LED_REPORT_ID1;
+}
+
+static int asus_slash_init_unlocked(struct asus_drvdata *drvdata)
+{
+	u8 rpt = asus_slash_report_id(drvdata);
+	u8 pkt1[] = { rpt, 0xd7, 0x00, 0x00, 0x01, 0xac };
+	u8 pkt2[] = { rpt, 0xd2, 0x02, 0x01, 0x08, 0xab };
+	int ret;
+
+	ret = asus_aura_set_feature_unlocked(drvdata, pkt1, sizeof(pkt1));
+	if (ret < 0)
+		return ret;
+
+	return asus_aura_set_feature_unlocked(drvdata, pkt2, sizeof(pkt2));
+}
+
+static int asus_slash_set_options_unlocked(struct asus_drvdata *drvdata,
+					   bool enabled, u8 brightness,
+					   u8 interval)
+{
+	u8 rpt = asus_slash_report_id(drvdata);
+	u8 pkt[] = {
+		rpt, 0xd3, 0x03, 0x01, 0x08, 0xab, 0xff, 0x01,
+		enabled ? 1 : 0, 0x06, brightness, 0xff, interval
+	};
+
+	return asus_aura_set_feature_unlocked(drvdata, pkt, sizeof(pkt));
+}
+
+static int asus_slash_set_mode_unlocked(struct asus_drvdata *drvdata, u8 mode)
+{
+	u8 rpt = asus_slash_report_id(drvdata);
+	u8 pkt1[] = { rpt, 0xd2, 0x03, 0x00, 0x0c };
+	u8 pkt2[] = {
+		rpt, 0xd3, 0x04, 0x00, 0x0c, 0x01, mode, 0x02,
+		0x19, 0x03, 0x13, 0x04, 0x11, 0x05, 0x12, 0x06, 0x13
+	};
+	int ret;
+
+	ret = asus_aura_set_feature_unlocked(drvdata, pkt1, sizeof(pkt1));
+	if (ret < 0)
+		return ret;
+
+	return asus_aura_set_feature_unlocked(drvdata, pkt2, sizeof(pkt2));
+}
+
+static int asus_slash_save_unlocked(struct asus_drvdata *drvdata)
+{
+	u8 rpt = asus_slash_report_id(drvdata);
+	u8 pkt[] = { rpt, 0xd4, 0x00, 0x00, 0x01, 0xab };
+
+	return asus_aura_set_feature_unlocked(drvdata, pkt, sizeof(pkt));
+}
+
+static int asus_slash_apply_options_unlocked(struct asus_drvdata *drvdata,
+					     bool enabled, u8 brightness,
+					     u8 interval)
+{
+	int ret;
+
+	ret = asus_slash_set_options_unlocked(drvdata, enabled, brightness,
+					      interval);
+	if (ret < 0)
+		return ret;
+
+	return asus_slash_save_unlocked(drvdata);
+}
+
+static int asus_slash_apply_mode_unlocked(struct asus_drvdata *drvdata, u8 mode)
+{
+	int ret;
+
+	ret = asus_slash_set_mode_unlocked(drvdata, mode);
+	if (ret < 0)
+		return ret;
+
+	return asus_slash_save_unlocked(drvdata);
+}
+
+/*
+ * Slash persistence packets (0xd3 ... 0xa0/0xa1/0xa4) map DL
+ * boot/sleep/shutdown onto those slots; awake has no dedicated packet and
+ * tracks enabled. Lid/battery triggers remain outside power_states.
+ */
+static int asus_slash_write_power_unlocked(struct asus_drvdata *drvdata,
+					   u32 states)
+{
+	u8 rpt = asus_slash_report_id(drvdata);
+	u8 boot = !!(states & DL_POWER_STATE_BOOT);
+	u8 sleep = !!(states & DL_POWER_STATE_SLEEP);
+	u8 shutdown = !!(states & DL_POWER_STATE_SHUTDOWN);
+	u8 pkt_boot[] = {
+		rpt, 0xd3, 0x03, 0x01, 0x08, 0xa0, 0x04, 0xff, boot, 0x01, 0xff, 0x00
+	};
+	u8 pkt_sleep[] = {
+		rpt, 0xd3, 0x03, 0x01, 0x08, 0xa1, 0x00, 0xff, !sleep, 0x02, 0xff, 0xff
+	};
+	u8 pkt_shutdown[] = {
+		rpt, 0xd3, 0x03, 0x01, 0x08, 0xa4, 0x05, 0xff, shutdown, 0x01, 0xff, 0x00
+	};
+	int ret;
+
+	ret = asus_aura_set_feature_unlocked(drvdata, pkt_boot, sizeof(pkt_boot));
+	if (ret < 0)
+		return ret;
+	ret = asus_aura_set_feature_unlocked(drvdata, pkt_sleep, sizeof(pkt_sleep));
+	if (ret < 0)
+		return ret;
+	return asus_aura_set_feature_unlocked(drvdata, pkt_shutdown,
+					      sizeof(pkt_shutdown));
+}
+
+static int asus_slash_set_effect(struct led_classdev_dynamic *ldev,
+				 unsigned int index)
+{
+	struct asus_drvdata *drvdata = ldev->driver_data;
+	int ret;
+
+	if (index >= ARRAY_SIZE(asus_slash_modes))
+		return -EINVAL;
+
+	guard(mutex)(&drvdata->aura_lock);
+
+	ret = asus_slash_apply_mode_unlocked(drvdata, asus_slash_modes[index].mode);
+	if (ret < 0)
+		return ret;
+
+	if (!ldev->enabled)
+		return 0;
+
+	return asus_slash_apply_options_unlocked(drvdata, true,
+						 ldev->cdev.brightness,
+						 ldev->speed);
+}
+
+static int asus_slash_set_speed(struct led_classdev_dynamic *ldev,
+				unsigned int speed)
+{
+	struct asus_drvdata *drvdata = ldev->driver_data;
+
+	if (speed > ASUS_SLASH_INTERVAL_MAX)
+		return -EINVAL;
+
+	if (!ldev->enabled)
+		return 0;
+
+	guard(mutex)(&drvdata->aura_lock);
+
+	return asus_slash_apply_options_unlocked(drvdata, true,
+						 ldev->cdev.brightness, speed);
+}
+
+static int asus_slash_set_enabled(struct led_classdev_dynamic *ldev, bool enabled)
+{
+	struct asus_drvdata *drvdata = ldev->driver_data;
+
+	guard(mutex)(&drvdata->aura_lock);
+	return asus_slash_apply_options_unlocked(drvdata, enabled,
+						 ldev->cdev.brightness,
+						 ldev->speed);
+}
+
+static int asus_slash_set_power_states(struct led_classdev_dynamic *ldev,
+				       u32 active_states)
+{
+	struct asus_drvdata *drvdata = ldev->driver_data;
+
+	guard(mutex)(&drvdata->aura_lock);
+
+	return asus_slash_write_power_unlocked(drvdata, active_states);
+}
+
+static int asus_slash_brightness_set_blocking(struct led_classdev *cdev,
+					      enum led_brightness brightness)
+{
+	struct led_classdev_dynamic *ldev = lcdev_to_dldev(cdev);
+	struct asus_drvdata *drvdata = ldev->driver_data;
+
+	guard(mutex)(&ldev->lock);
+	guard(mutex)(&drvdata->aura_lock);
+
+	/*
+	 * Brightness is intensity only. Zone on/off belongs to enabled; do not
+	 * gate Slash when userspace or triggers write brightness 0.
+	 */
+	return asus_slash_apply_options_unlocked(drvdata, ldev->enabled,
+						 brightness, ldev->speed);
+}
+
+static const struct led_dynamic_ops asus_slash_ops = {
+	.set_effect = asus_slash_set_effect,
+	.set_speed = asus_slash_set_speed,
+	.set_enabled = asus_slash_set_enabled,
+	.set_power_states = asus_slash_set_power_states,
+};
+
+static int asus_init_slash(struct hid_device *hdev)
+{
+	struct asus_drvdata *drvdata = hid_get_drvdata(hdev);
+	struct led_classdev_dynamic *ldev = &drvdata->dldev_slash;
+	unsigned int i;
+	int ret;
+
+	if (!asus_device_has_slash(hdev))
+		return 0;
+
+	BUILD_BUG_ON(ARRAY_SIZE(asus_slash_modes) > ASUS_SLASH_MAX_EFFECTS);
+
+	for (i = 0; i < ARRAY_SIZE(asus_slash_modes); i++)
+		drvdata->effects_slash[i] = asus_slash_modes[i].name;
+
+	ldev->cdev.name = "asus::slash";
+	/* Firmware / asusctl use a full 0-255 scale (not Ally's 0-3). */
+	ldev->cdev.max_brightness = 255;
+	ldev->cdev.brightness = 255;
+	ldev->cdev.brightness_set_blocking = asus_slash_brightness_set_blocking;
+	ldev->ops = &asus_slash_ops;
+	ldev->driver_data = drvdata;
+	ldev->zone_type = "slash";
+	ldev->led_count = 1;
+	ldev->effects = (const char * const *)drvdata->effects_slash;
+	ldev->num_effects = ARRAY_SIZE(asus_slash_modes);
+	ldev->current_effect = 0;
+	ldev->speed = 0;
+	ldev->speed_min = 0;
+	ldev->speed_max = ASUS_SLASH_INTERVAL_MAX;
+	ldev->enabled = true;
+	ldev->supported_power_states = DL_POWER_STATE_BOOT |
+				       DL_POWER_STATE_SLEEP |
+				       DL_POWER_STATE_SHUTDOWN;
+	ldev->active_power_states = ldev->supported_power_states;
+
+	scoped_guard(mutex, &drvdata->aura_lock) {
+		ret = asus_slash_init_unlocked(drvdata);
+		if (ret < 0) {
+			hid_warn(hdev, "Failed to initialize Slash lighting: %d\n",
+				 ret);
+			return ret;
+		}
+
+		ret = asus_slash_apply_mode_unlocked(drvdata,
+						     asus_slash_modes[0].mode);
+		if (ret < 0)
+			return ret;
+
+		ret = asus_slash_apply_options_unlocked(drvdata, true,
+							ldev->cdev.brightness,
+							ldev->speed);
+		if (ret < 0)
+			return ret;
+
+		ret = asus_slash_write_power_unlocked(drvdata,
+						      ldev->active_power_states);
+		if (ret < 0)
+			hid_warn(hdev, "Failed to init Slash power_states: %d\n",
+				 ret);
+	}
+
+	ret = devm_led_classdev_dynamic_register(&hdev->dev, ldev);
+	if (ret < 0) {
+		hid_warn(hdev, "Failed to register Slash Dynamic Lighting: %d\n",
+			 ret);
+		return ret;
+	}
+
+	drvdata->has_dldev_slash = true;
+	hid_info(hdev, "Registered Slash Dynamic Lighting: asus::slash\n");
+	return 0;
+}
+
+static void asus_slash_restore(struct asus_drvdata *drvdata)
+{
+	struct led_classdev_dynamic *ldev = &drvdata->dldev_slash;
+	int ret;
+
+	if (!drvdata->has_dldev_slash)
+		return;
+
+	guard(mutex)(&ldev->lock);
+	if (!ldev->enabled)
+		return;
+
+	scoped_guard(mutex, &drvdata->aura_lock) {
+		u8 mode = ldev->current_effect < ARRAY_SIZE(asus_slash_modes) ?
+			  asus_slash_modes[ldev->current_effect].mode :
+			  asus_slash_modes[0].mode;
+
+		ret = asus_slash_init_unlocked(drvdata);
+		if (ret < 0) {
+			hid_warn(drvdata->hdev,
+				 "Failed to re-init Slash: %d\n", ret);
+			return;
+		}
+		ret = asus_slash_apply_mode_unlocked(drvdata, mode);
+		if (ret < 0) {
+			hid_warn(drvdata->hdev,
+				 "Failed to restore Slash mode: %d\n", ret);
+			return;
+		}
+		ret = asus_slash_apply_options_unlocked(drvdata, true,
+							ldev->cdev.brightness,
+							ldev->speed);
+		if (ret < 0) {
+			hid_warn(drvdata->hdev,
+				 "Failed to restore Slash options: %d\n", ret);
+			return;
+		}
+		ret = asus_slash_write_power_unlocked(drvdata,
+						      ldev->active_power_states);
+		if (ret < 0)
+			hid_warn(drvdata->hdev,
+				 "Failed to restore Slash power_states: %d\n",
+				 ret);
+	}
+}
+
 /*
  * After some USB reset/rebind cycles the MCU misses the first Aura layout
  * probe and probe skipped DL registration. Retry once lighting reports are
@@ -4438,21 +4924,34 @@ static void asus_retry_dynamic_lighting(struct hid_device *hdev)
 
 	if (!asus_dynamic_lighting_supported(hdev, drvdata))
 		return;
-	if (drvdata->has_dldev_kbd)
-		return;
 	if (!asus_has_report_id(hdev, FEATURE_KBD_LED_REPORT_ID1) &&
 	    !asus_has_report_id(hdev, FEATURE_KBD_LED_REPORT_ID2))
 		return;
 
-	ret = asus_init_dynamic_lighting(hdev);
-	if (ret < 0)
-		hid_warn(hdev, "Dynamic Lighting retry failed: %d\n", ret);
+	if (!drvdata->has_dldev_kbd) {
+		ret = asus_init_dynamic_lighting(hdev);
+		if (ret < 0)
+			hid_warn(hdev, "Dynamic Lighting retry failed: %d\n", ret);
+	}
+
+	/* Slash is independent of keyboard registration. */
+	if (!drvdata->has_dldev_slash) {
+		ret = asus_init_slash(hdev);
+		if (ret < 0)
+			hid_warn(hdev, "Slash Dynamic Lighting retry failed: %d\n",
+				 ret);
+	}
 }
 
 static void asus_unregister_dynamic_lighting(struct hid_device *hdev)
 {
 	struct asus_drvdata *drvdata = hid_get_drvdata(hdev);
 
+	if (drvdata->has_dldev_slash) {
+		drvdata->has_dldev_slash = false;
+		devm_led_classdev_dynamic_unregister(&hdev->dev,
+						     &drvdata->dldev_slash);
+	}
 	if (drvdata->has_dldev_lightbar) {
 		drvdata->has_dldev_lightbar = false;
 		devm_led_classdev_dynamic_unregister(&hdev->dev,
