@@ -32,7 +32,9 @@
 #include <linux/platform_profile.h>
 #include <linux/leds.h>
 #include <linux/led-dynamic-lighting.h>
+#include <linux/sort.h>
 #include <linux/string.h>
+#include <linux/unaligned.h>
 
 #include "hid-ids.h"
 
@@ -161,6 +163,37 @@ MODULE_DESCRIPTION("Asus HID Keyboard and TouchPad");
 #define AURA_DIRECT_ROUTING_DEFAULT	0x01
 #define AURA_DIRECT_CHUNK_FLAG		0x01
 
+/*
+ * Microsoft HID Lighting Illumination / LampArray (Usage Page 0x59).
+ *
+ * Match Windows Dynamic Lighting / Armoury Crate / G-Helper ownership:
+ *
+ * - Host RGB (effect "static" solid colour, and "direct" frames) uses the
+ *   sibling LampArray interface when present. Do not release LampArray only
+ *   to paint a solid colour.
+ * - Firmware animations (breathe, rainbow_*, pulse, ...) use Aura 0xb3 on
+ *   report 0x5d after releasing LampArray; then re-push any sibling that
+ *   still has a cached host-RGB frame.
+ * - Without LampArray, host RGB falls back to Aura 0xBC; static without LA
+ *   uses 0xb3 like the firmware path.
+ *
+ * Linux Dynamic Lighting (led-class-dynamic / asus::*) is the userspace ABI.
+ * The LampArray USB interface is bound without hidraw so lighting stays
+ * exclusively under this driver.
+ */
+#define ASUS_HID_UP_LAMPARRAY		0x00590000
+#define ASUS_LAMPARRAY_MAX_LAMPS	64
+#define ASUS_LAMPARRAY_MULTI_MAX	8
+#define ASUS_LAMPARRAY_PURPOSE_CONTROL	0x01
+#define ASUS_LAMPARRAY_FLAG_COMPLETE	0x01
+#define ASUS_LAMPARRAY_RID_ATTR		0x01
+#define ASUS_LAMPARRAY_RID_REQUEST	0x02
+#define ASUS_LAMPARRAY_RID_RESPONSE	0x03
+#define ASUS_LAMPARRAY_RID_MULTI	0x04
+#define ASUS_LAMPARRAY_RID_CONTROL	0x06
+#define AURA_ZONE_ACTIVATE_LAMPARRAY	0x03
+#define AURA_ZONE_RELEASE_LAMPARRAY	0x04
+
 /* Spurious HID codes sent by QUIRK_ROG_NKEY_KEYBOARD devices */
 #define ASUS_SPURIOUS_CODE_0XEA 0xea
 #define ASUS_SPURIOUS_CODE_0XEC 0xec
@@ -267,6 +300,14 @@ struct asus_touchpad_info {
 	int report_size;
 };
 
+#if IS_REACHABLE(CONFIG_LEDS_CLASS_DYNAMIC)
+struct asus_lamparray_lamp {
+	u16 id;
+	s32 x;
+	bool keyboard;
+};
+#endif
+
 struct asus_drvdata {
 	unsigned long quirks;
 	struct hid_device *hdev;
@@ -324,6 +365,14 @@ struct asus_drvdata {
 	u8 lb_direct_buf[ROG_STRIX_LIGHTBAR_BUF_SIZE];
 	bool kbd_direct_valid;
 	bool lb_direct_valid;
+	struct hid_device *lamparray_hdev;
+	u8 *lamparray_buf;
+	size_t lamparray_buf_len;
+	u8 lamparray_rid_base;
+	unsigned int lamparray_count;
+	bool lamparray_controlled;
+	bool lamparray_unavailable;
+	struct asus_lamparray_lamp *lamparray_lamps;
 #endif
 };
 
@@ -1733,6 +1782,10 @@ static int asus_init_dynamic_lighting(struct hid_device *hdev);
 static void asus_retry_dynamic_lighting(struct hid_device *hdev);
 static void asus_aura_restore(struct asus_drvdata *drvdata);
 static void asus_unregister_dynamic_lighting(struct hid_device *hdev);
+static bool asus_is_lamparray_interface(struct hid_device *hdev);
+static void asus_lamparray_unbind_from_owners(struct hid_device *la_hdev);
+static void asus_lamparray_release_unlocked(struct asus_drvdata *drvdata);
+static void asus_lamparray_free_unlocked(struct asus_drvdata *drvdata);
 #else /* !IS_REACHABLE(CONFIG_LEDS_CLASS_DYNAMIC) */
 
 static inline bool asus_dynamic_lighting_supported(struct hid_device *hdev,
@@ -1752,6 +1805,11 @@ static inline void asus_aura_capture_boot_effect(struct hid_device *hdev)
 
 static inline void asus_unregister_dynamic_lighting(struct hid_device *hdev)
 {
+}
+
+static inline bool asus_is_lamparray_interface(struct hid_device *hdev)
+{
+	return false;
 }
 
 #endif /* IS_REACHABLE(CONFIG_LEDS_CLASS_DYNAMIC) */
@@ -1903,6 +1961,24 @@ static int asus_probe(struct hid_device *hdev, const struct hid_device_id *id)
 			is_vendor = true;
 	}
 
+#if IS_REACHABLE(CONFIG_LEDS_CLASS_DYNAMIC)
+	/*
+	 * LampArray is a Dynamic Lighting backend owned in-kernel: do not
+	 * export hidraw for that interface. Aura 0xBC remains the fallback
+	 * when LampArray is absent.
+	 */
+	if (asus_dynamic_lighting_supported(hdev, drvdata) &&
+	    asus_is_lamparray_interface(hdev)) {
+		ret = hid_hw_start(hdev, 0);
+		if (ret) {
+			hid_err(hdev, "Asus LampArray hw start failed: %d\n", ret);
+			return ret;
+		}
+		hid_info(hdev, "Bound ASUS LampArray interface (no hidraw)\n");
+		return 0;
+	}
+#endif
+
 	ret = asus_worker_create(hdev, drvdata);
 	if (ret) {
 		hid_warn(hdev, "Failed to initialize worker: %d\n", ret);
@@ -2008,7 +2084,25 @@ static void asus_remove(struct hid_device *hdev)
 		asus_hid_unregister_listener(&drvdata->listener);
 
 #if IS_REACHABLE(CONFIG_LEDS_CLASS_DYNAMIC)
+	if (asus_dynamic_lighting_supported(hdev, drvdata) &&
+	    asus_is_lamparray_interface(hdev)) {
+		asus_lamparray_unbind_from_owners(hdev);
+		hid_hw_stop(hdev);
+		return;
+	}
 	asus_unregister_dynamic_lighting(hdev);
+	if (drvdata->lamparray_hdev) {
+		struct hid_device *la = NULL;
+
+		scoped_guard(mutex, &drvdata->aura_lock) {
+			asus_lamparray_release_unlocked(drvdata);
+			la = drvdata->lamparray_hdev;
+			drvdata->lamparray_hdev = NULL;
+			asus_lamparray_free_unlocked(drvdata);
+		}
+		if (la)
+			put_device(&la->dev);
+	}
 #endif
 
 	if (drvdata->xgm_led)
@@ -2768,10 +2862,487 @@ static int asus_aura_write_zone_range(struct asus_drvdata *drvdata,
 	return asus_aura_commit(drvdata);
 }
 
+static size_t asus_feature_report_len(struct hid_device *hdev, u8 id)
+{
+	struct hid_report *report;
+
+	report = hdev->report_enum[HID_FEATURE_REPORT].report_id_hash[id];
+	if (!report)
+		return 0;
+	return hid_report_len(report);
+}
+
+static int asus_lamparray_detect_base(struct hid_device *hdev)
+{
+	bool has_up_lamparray = false;
+	unsigned int i;
+	u8 base;
+
+	if (asus_has_report_id(hdev, FEATURE_KBD_LED_REPORT_ID1) ||
+	    asus_has_report_id(hdev, FEATURE_KBD_LED_REPORT_ID2))
+		return -ENODEV;
+
+	/*
+	 * Verify the descriptor actually exposes a HID Lighting and
+	 * Illumination (Usage Page 0x59) collection before claiming the
+	 * interface and suppressing hidraw.
+	 */
+	for (i = 0; i < hdev->maxcollection; i++) {
+		if ((hdev->collection[i].usage & HID_USAGE_PAGE) ==
+		    ASUS_HID_UP_LAMPARRAY) {
+			has_up_lamparray = true;
+			break;
+		}
+	}
+	if (!has_up_lamparray)
+		return -ENODEV;
+
+	for (base = 0; base <= 0x40; base += 0x40) {
+		if (asus_feature_report_len(hdev, base + ASUS_LAMPARRAY_RID_ATTR) &&
+		    asus_feature_report_len(hdev, base + ASUS_LAMPARRAY_RID_MULTI) &&
+		    asus_feature_report_len(hdev, base + ASUS_LAMPARRAY_RID_CONTROL))
+			return base;
+	}
+
+	return -ENODEV;
+}
+
+static bool asus_is_lamparray_interface(struct hid_device *hdev)
+{
+	return asus_lamparray_detect_base(hdev) >= 0;
+}
+
+static u8 asus_lamparray_rid(struct asus_drvdata *drvdata, u8 offset)
+{
+	return drvdata->lamparray_rid_base + offset;
+}
+
+static int asus_lamparray_raw(struct asus_drvdata *drvdata, u8 *buf, size_t len,
+			      bool get)
+{
+	int ret;
+
+	if (!drvdata->lamparray_hdev || !len)
+		return -ENODEV;
+
+	ret = hid_hw_power(drvdata->lamparray_hdev, PM_HINT_FULLON);
+	if (ret < 0)
+		return ret;
+
+	ret = hid_hw_raw_request(drvdata->lamparray_hdev, buf[0], buf, len,
+				 HID_FEATURE_REPORT,
+				 get ? HID_REQ_GET_REPORT : HID_REQ_SET_REPORT);
+	hid_hw_power(drvdata->lamparray_hdev, PM_HINT_NORMAL);
+	if (ret < 0)
+		return ret;
+	if (ret < (int)len)
+		return -EIO;
+
+	return 0;
+}
+
+static void asus_lamparray_prepare(struct asus_drvdata *drvdata, u8 rid)
+{
+	memset(drvdata->lamparray_buf, 0, drvdata->lamparray_buf_len);
+	drvdata->lamparray_buf[0] = rid;
+}
+
+static struct hid_device *asus_find_lamparray_sibling(struct hid_device *hdev)
+{
+	struct usb_interface *intf;
+	struct usb_device *udev;
+	struct usb_host_config *config;
+	unsigned int i;
+
+	if (!hid_is_usb(hdev))
+		return NULL;
+
+	intf = to_usb_interface(hdev->dev.parent);
+	udev = interface_to_usbdev(intf);
+	if (!udev->actconfig)
+		return NULL;
+
+	config = udev->actconfig;
+	for (i = 0; i < config->desc.bNumInterfaces; i++) {
+		struct usb_interface *other = config->interface[i];
+		struct hid_device *other_hdev;
+
+		if (!other || other == intf)
+			continue;
+		if (!other->dev.driver || other->dev.driver != intf->dev.driver)
+			continue;
+
+		other_hdev = usb_get_intfdata(other);
+		if (!other_hdev)
+			continue;
+		if (other_hdev->vendor != hdev->vendor ||
+		    other_hdev->product != hdev->product)
+			continue;
+		if (asus_is_lamparray_interface(other_hdev))
+			return other_hdev;
+	}
+
+	return NULL;
+}
+
+static void asus_lamparray_free_unlocked(struct asus_drvdata *drvdata)
+{
+	kfree(drvdata->lamparray_lamps);
+	kfree(drvdata->lamparray_buf);
+	drvdata->lamparray_lamps = NULL;
+	drvdata->lamparray_buf = NULL;
+	drvdata->lamparray_buf_len = 0;
+	drvdata->lamparray_count = 0;
+	drvdata->lamparray_controlled = false;
+}
+
+static void asus_lamparray_unbind_from_owners(struct hid_device *la_hdev)
+{
+	struct usb_interface *intf;
+	struct usb_device *udev;
+	struct usb_host_config *config;
+	unsigned int i;
+
+	if (!hid_is_usb(la_hdev))
+		return;
+
+	intf = to_usb_interface(la_hdev->dev.parent);
+	udev = interface_to_usbdev(intf);
+	if (!udev->actconfig)
+		return;
+
+	config = udev->actconfig;
+	for (i = 0; i < config->desc.bNumInterfaces; i++) {
+		struct usb_interface *other = config->interface[i];
+		struct hid_device *other_hdev;
+		struct asus_drvdata *owner;
+
+		if (!other || other == intf)
+			continue;
+		if (!other->dev.driver || other->dev.driver != intf->dev.driver)
+			continue;
+
+		other_hdev = usb_get_intfdata(other);
+		if (!other_hdev || other_hdev->driver != la_hdev->driver)
+			continue;
+
+		owner = hid_get_drvdata(other_hdev);
+		if (!owner)
+			continue;
+
+		mutex_lock(&owner->aura_lock);
+		if (owner->lamparray_hdev == la_hdev) {
+			asus_lamparray_free_unlocked(owner);
+			owner->lamparray_hdev = NULL;
+			owner->lamparray_unavailable = true;
+			mutex_unlock(&owner->aura_lock);
+			put_device(&la_hdev->dev);
+			continue;
+		}
+		mutex_unlock(&owner->aura_lock);
+	}
+}
+
+static int asus_lamparray_cmp_x(const void *a, const void *b)
+{
+	const struct asus_lamparray_lamp *la = a;
+	const struct asus_lamparray_lamp *lb = b;
+
+	return cmp_int(la->x, lb->x);
+}
+
+static int asus_lamparray_init_from_hdev(struct asus_drvdata *drvdata,
+					 struct hid_device *la_hdev)
+{
+	struct asus_lamparray_lamp *lamps;
+	u8 *buf;
+	size_t attr_len, req_len, resp_len, multi_len, ctrl_len, max_len;
+	unsigned int count, i;
+	int base, ret;
+
+	base = asus_lamparray_detect_base(la_hdev);
+	if (base < 0)
+		return base;
+
+	attr_len = asus_feature_report_len(la_hdev, base + ASUS_LAMPARRAY_RID_ATTR);
+	req_len = asus_feature_report_len(la_hdev, base + ASUS_LAMPARRAY_RID_REQUEST);
+	resp_len = asus_feature_report_len(la_hdev, base + ASUS_LAMPARRAY_RID_RESPONSE);
+	multi_len = asus_feature_report_len(la_hdev, base + ASUS_LAMPARRAY_RID_MULTI);
+	ctrl_len = asus_feature_report_len(la_hdev, base + ASUS_LAMPARRAY_RID_CONTROL);
+	max_len = max3(max(attr_len, req_len), max(resp_len, multi_len), ctrl_len);
+	if (attr_len < 3 || req_len < 3 || resp_len < 23 || multi_len < 51 ||
+	    ctrl_len < 2 || !max_len)
+		return -EPROTO;
+
+	buf = kzalloc(max_len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	/*
+	 * Keep allocations temporary until discovery succeeds. A failed init
+	 * must not leave stale buffers on drvdata across later retries.
+	 */
+	drvdata->lamparray_buf = buf;
+	drvdata->lamparray_buf_len = max_len;
+	drvdata->lamparray_rid_base = base;
+	drvdata->lamparray_hdev = la_hdev;
+
+	asus_lamparray_prepare(drvdata, base + ASUS_LAMPARRAY_RID_ATTR);
+	ret = asus_lamparray_raw(drvdata, buf, attr_len, true);
+	if (ret < 0)
+		goto err_free;
+
+	count = get_unaligned_le16(buf + 1);
+	if (!count || count > ASUS_LAMPARRAY_MAX_LAMPS) {
+		ret = -EPROTO;
+		goto err_free;
+	}
+
+	lamps = kzalloc_objs(*lamps, count);
+	if (!lamps) {
+		ret = -ENOMEM;
+		goto err_free;
+	}
+
+	for (i = 0; i < count; i++) {
+		u32 purposes;
+
+		asus_lamparray_prepare(drvdata, base + ASUS_LAMPARRAY_RID_REQUEST);
+		put_unaligned_le16(i, buf + 1);
+		ret = asus_lamparray_raw(drvdata, buf, req_len, false);
+		if (ret < 0)
+			goto err_free_lamps;
+
+		asus_lamparray_prepare(drvdata, base + ASUS_LAMPARRAY_RID_RESPONSE);
+		ret = asus_lamparray_raw(drvdata, buf, resp_len, true);
+		if (ret < 0)
+			goto err_free_lamps;
+
+		/*
+		 * LampId@1, PositionX@3, LampPurposes@19 (HID Lighting).
+		 * ASUS ROG/Ally firmware reports Control (0x01) rather than
+		 * HID Keyboard (0x10) for keyboard/controller lamps.
+		 */
+		lamps[i].id = get_unaligned_le16(buf + 1);
+		lamps[i].x = (s32)get_unaligned_le32(buf + 3);
+		purposes = get_unaligned_le32(buf + 19);
+		lamps[i].keyboard =
+			!!(purposes & ASUS_LAMPARRAY_PURPOSE_CONTROL);
+	}
+
+	sort(lamps, count, sizeof(*lamps), asus_lamparray_cmp_x, NULL);
+	drvdata->lamparray_lamps = lamps;
+	drvdata->lamparray_count = count;
+	get_device(&la_hdev->dev);
+	hid_info(drvdata->hdev,
+		 "LampArray direct RGB backend (%u lamps, rid_base=0x%02x)\n",
+		 count, base);
+	return 0;
+
+err_free_lamps:
+	kfree(lamps);
+err_free:
+	drvdata->lamparray_hdev = NULL;
+	drvdata->lamparray_buf = NULL;
+	drvdata->lamparray_buf_len = 0;
+	drvdata->lamparray_lamps = NULL;
+	drvdata->lamparray_count = 0;
+	kfree(buf);
+	return ret;
+}
+
+static void asus_lamparray_try_init_unlocked(struct asus_drvdata *drvdata)
+{
+	struct hid_device *sibling;
+	int ret;
+
+	if (drvdata->lamparray_count || drvdata->lamparray_unavailable)
+		return;
+
+	sibling = asus_find_lamparray_sibling(drvdata->hdev);
+	if (!sibling)
+		return;
+
+	ret = asus_lamparray_init_from_hdev(drvdata, sibling);
+	if (ret < 0) {
+		drvdata->lamparray_unavailable = true;
+		hid_warn(drvdata->hdev, "LampArray init failed: %d\n", ret);
+	}
+}
+
+static int asus_lamparray_set_control_unlocked(struct asus_drvdata *drvdata,
+					       bool autonomous)
+{
+	u8 rid = asus_lamparray_rid(drvdata, ASUS_LAMPARRAY_RID_CONTROL);
+	size_t len = asus_feature_report_len(drvdata->lamparray_hdev, rid);
+
+	if (len < 2)
+		return -EPROTO;
+
+	asus_lamparray_prepare(drvdata, rid);
+	drvdata->lamparray_buf[1] = autonomous ? 0x01 : 0x00;
+	return asus_lamparray_raw(drvdata, drvdata->lamparray_buf, len, false);
+}
+
+static int asus_lamparray_aura_handoff_unlocked(struct asus_drvdata *drvdata,
+						u8 zone, bool release)
+{
+	u8 aura[AURA_FEATURE_REPORT_SIZE] = {
+		FEATURE_KBD_LED_REPORT_ID1,
+		AURA_CMD_ZONE_ENABLE,
+		zone,
+		0x01,
+	};
+
+	if (release)
+		aura[4] = 0x01;
+
+	return asus_aura_set_feature_unlocked(drvdata, aura, sizeof(aura));
+}
+
+static int asus_lamparray_take_control_unlocked(struct asus_drvdata *drvdata)
+{
+	int ret;
+
+	if (drvdata->lamparray_controlled)
+		return 0;
+
+	ret = asus_lamparray_aura_handoff_unlocked(drvdata,
+						   AURA_ZONE_ACTIVATE_LAMPARRAY,
+						   false);
+	if (ret < 0)
+		return ret;
+
+	/* Match G-Helper: pulse then clear AutonomousMode for host control */
+	ret = asus_lamparray_set_control_unlocked(drvdata, true);
+	if (ret < 0)
+		return ret;
+	ret = asus_lamparray_set_control_unlocked(drvdata, false);
+	if (ret < 0)
+		return ret;
+
+	drvdata->lamparray_controlled = true;
+	return 0;
+}
+
+static void asus_lamparray_release_unlocked(struct asus_drvdata *drvdata)
+{
+	if (!drvdata->lamparray_count || !drvdata->lamparray_controlled)
+		return;
+
+	asus_lamparray_set_control_unlocked(drvdata, true);
+	asus_lamparray_aura_handoff_unlocked(drvdata,
+					     AURA_ZONE_RELEASE_LAMPARRAY,
+					     true);
+	drvdata->lamparray_controlled = false;
+}
+
+static void asus_lamparray_sample_rgb(const u8 *buf, unsigned int nleds,
+				      unsigned int idx, unsigned int n,
+				      u8 *r, u8 *g, u8 *b)
+{
+	unsigned int zi;
+
+	if (!buf || !nleds || !n) {
+		*r = *g = *b = 0;
+		return;
+	}
+
+	zi = (idx * nleds) / n;
+	if (zi >= nleds)
+		zi = nleds - 1;
+	*r = buf[zi * 3];
+	*g = buf[zi * 3 + 1];
+	*b = buf[zi * 3 + 2];
+}
+
 static unsigned int asus_aura_lb_led_count(struct asus_drvdata *drvdata)
 {
 	return drvdata->is_strix_4zone ? ROG_STRIX_4ZONE_LIGHTBAR_LEDS :
 					 ROG_STRIX_LIGHTBAR_LEDS;
+}
+
+/*
+ * Update only the lamps for one zone. MultiUpdate lists those lamp ids, so
+ * the other zone keeps whatever the controller already shows.
+ */
+static int asus_lamparray_apply_unlocked(struct asus_drvdata *drvdata,
+					 bool keyboard)
+{
+	unsigned int match[ASUS_LAMPARRAY_MAX_LAMPS];
+	unsigned int nmatch = 0, idx = 0, i;
+	unsigned int src_leds;
+	const u8 *src;
+	u8 *buf = drvdata->lamparray_buf;
+	u8 rid_multi = asus_lamparray_rid(drvdata, ASUS_LAMPARRAY_RID_MULTI);
+	size_t multi_len;
+	int ret;
+
+	for (i = 0; i < drvdata->lamparray_count; i++) {
+		if (drvdata->lamparray_lamps[i].keyboard == keyboard)
+			match[nmatch++] = i;
+	}
+	/*
+	 * No lamps for this zone: let callers fall back to Aura 0xBC.
+	 * Check before take_control so an empty match does not claim the
+	 * LampArray sibling and then report success.
+	 */
+	if (!nmatch)
+		return -ENODEV;
+
+	ret = asus_lamparray_take_control_unlocked(drvdata);
+	if (ret < 0)
+		return ret;
+
+	src = keyboard ? drvdata->kbd_direct_buf : drvdata->lb_direct_buf;
+	src_leds = keyboard ? ROG_STRIX_4ZONE_KBD_LEDS :
+			      asus_aura_lb_led_count(drvdata);
+
+	multi_len = asus_feature_report_len(drvdata->lamparray_hdev, rid_multi);
+	if (multi_len < 51)
+		return -EPROTO;
+
+	for (i = 0; i < nmatch; i += ASUS_LAMPARRAY_MULTI_MAX) {
+		unsigned int n = min_t(unsigned int, ASUS_LAMPARRAY_MULTI_MAX,
+				       nmatch - i);
+		unsigned int id_off = 3;
+		unsigned int col_off = 3 + ASUS_LAMPARRAY_MULTI_MAX * 2;
+		unsigned int j;
+
+		asus_lamparray_prepare(drvdata, rid_multi);
+		buf[1] = n;
+		buf[2] = (i + n >= nmatch) ? ASUS_LAMPARRAY_FLAG_COMPLETE : 0;
+
+		for (j = 0; j < n; j++) {
+			unsigned int lamp = match[i + j];
+			u16 id = drvdata->lamparray_lamps[lamp].id;
+			u8 r, g, b;
+
+			asus_lamparray_sample_rgb(src, src_leds, idx++, nmatch,
+						  &r, &g, &b);
+			put_unaligned_le16(id, buf + id_off + j * 2);
+			buf[col_off + j * 4 + 0] = r;
+			buf[col_off + j * 4 + 1] = g;
+			buf[col_off + j * 4 + 2] = b;
+			buf[col_off + j * 4 + 3] = 0xff;
+		}
+
+		ret = asus_lamparray_raw(drvdata, buf, multi_len, false);
+		if (ret < 0)
+			return ret;
+	}
+
+	return 0;
+}
+
+/* Prefer LampArray; callers keep Aura 0xBC as fallback on -ENODEV. */
+static int asus_lamparray_try_apply_unlocked(struct asus_drvdata *drvdata,
+					     bool keyboard)
+{
+	asus_lamparray_try_init_unlocked(drvdata);
+	if (!drvdata->lamparray_count)
+		return -ENODEV;
+	return asus_lamparray_apply_unlocked(drvdata, keyboard);
 }
 
 static bool asus_aura_is_lightbar(struct asus_drvdata *drvdata,
@@ -2820,8 +3391,14 @@ static int asus_aura_push_direct_unlocked(struct asus_drvdata *drvdata,
 	u8 buf[AURA_FEATURE_REPORT_SIZE];
 	size_t payload_len;
 
+	int ret;
+
 	if (keyboard ? !drvdata->kbd_direct_valid : !drvdata->lb_direct_valid)
 		return 0;
+
+	ret = asus_lamparray_try_apply_unlocked(drvdata, keyboard);
+	if (ret != -ENODEV)
+		return ret;
 
 	if (drvdata->is_strix_4zone)
 		return asus_aura_write_4zone_direct_bc_unlocked(drvdata);
@@ -2867,7 +3444,10 @@ static int asus_aura_strix_write_direct(struct asus_drvdata *drvdata,
 		if (buffer != drvdata->kbd_direct_buf)
 			memcpy(drvdata->kbd_direct_buf, buffer, leds * 3);
 		drvdata->kbd_direct_valid = true;
-		ret = asus_aura_write_4zone_direct_bc_unlocked(drvdata);
+
+		ret = asus_lamparray_try_apply_unlocked(drvdata, true);
+		if (ret == -ENODEV)
+			ret = asus_aura_write_4zone_direct_bc_unlocked(drvdata);
 		if (ret < 0) {
 			memcpy(drvdata->kbd_direct_buf, prev_buf,
 			       sizeof(prev_buf));
@@ -2876,8 +3456,31 @@ static int asus_aura_strix_write_direct(struct asus_drvdata *drvdata,
 		return ret;
 	}
 
-	if (size < ROG_STRIX_DIRECT_LEDS * 3)
-		return -EINVAL;
+	/*
+	 * Short frames: refresh the host-RGB cache first (LampArray reads
+	 * from it), then try LA. Reject the 0xBC fallback for short frames.
+	 */
+	if (size < ROG_STRIX_DIRECT_LEDS * 3) {
+		unsigned int leds = min_t(size_t, size / 3,
+					  ROG_STRIX_4ZONE_KBD_LEDS);
+		u8 prev_buf[sizeof(drvdata->kbd_direct_buf)];
+		bool prev_valid = drvdata->kbd_direct_valid;
+
+		memcpy(prev_buf, drvdata->kbd_direct_buf, sizeof(prev_buf));
+		if (buffer != drvdata->kbd_direct_buf)
+			memcpy(drvdata->kbd_direct_buf, buffer, leds * 3);
+		drvdata->kbd_direct_valid = true;
+
+		ret = asus_lamparray_try_apply_unlocked(drvdata, true);
+		if (ret == -ENODEV)
+			ret = -EINVAL;
+		if (ret < 0) {
+			memcpy(drvdata->kbd_direct_buf, prev_buf,
+			       sizeof(prev_buf));
+			drvdata->kbd_direct_valid = prev_valid;
+		}
+		return ret;
+	}
 
 	for (i = 0; i < ROG_STRIX_DIRECT_LEDS; i += ROG_STRIX_LEDS_PER_PKT) {
 		unsigned int leds = min_t(unsigned int,
@@ -2945,7 +3548,10 @@ static int asus_aura_lightbar_write_packet(struct asus_drvdata *drvdata,
 		if (buffer != drvdata->lb_direct_buf)
 			memcpy(drvdata->lb_direct_buf, buffer, leds * 3);
 		drvdata->lb_direct_valid = true;
-		ret = asus_aura_write_4zone_direct_bc_unlocked(drvdata);
+
+		ret = asus_lamparray_try_apply_unlocked(drvdata, false);
+		if (ret == -ENODEV)
+			ret = asus_aura_write_4zone_direct_bc_unlocked(drvdata);
 		if (ret < 0) {
 			memcpy(drvdata->lb_direct_buf, prev_buf,
 			       sizeof(prev_buf));
@@ -3012,6 +3618,160 @@ static void asus_aura_mark_effect_set(struct asus_drvdata *drvdata,
 		drvdata->lightbar_effect_set = true;
 }
 
+/*
+ * Cached host-RGB frame (LA-backed static or direct). Used after backlight /
+ * firmware handoff. Does not require ldev->enabled: set_enabled() updates that
+ * flag only after the callback returns.
+ */
+static bool asus_aura_zone_has_host_rgb(struct asus_drvdata *drvdata,
+					bool keyboard)
+{
+	struct led_classdev_dynamic *ldev = keyboard ? &drvdata->dldev_kbd :
+						      &drvdata->dldev_lightbar;
+	bool registered = keyboard ? drvdata->has_dldev_kbd :
+				     drvdata->has_dldev_lightbar;
+	bool valid = keyboard ? drvdata->kbd_direct_valid :
+				drvdata->lb_direct_valid;
+
+	return registered && valid &&
+	       (led_dynamic_effect_is(ldev, "direct") ||
+		led_dynamic_effect_is(ldev, "static"));
+}
+
+/* Sibling still showing host RGB and powered on -- re-push after 0xb3. */
+static bool asus_aura_zone_wants_lamparray(struct asus_drvdata *drvdata,
+					   bool keyboard)
+{
+	bool power_on = keyboard ? drvdata->kbd_power_on : drvdata->lb_power_on;
+
+	return asus_aura_zone_has_host_rgb(drvdata, keyboard) && power_on;
+}
+
+/* ba c5 c4 backlight can reset MCU colours -- restore host-RGB frames. */
+static int asus_aura_repost_host_rgb_unlocked(struct asus_drvdata *drvdata)
+{
+	int ret;
+
+	asus_lamparray_try_init_unlocked(drvdata);
+
+	if (asus_aura_zone_has_host_rgb(drvdata, true) &&
+	    drvdata->dldev_kbd.enabled) {
+		ret = asus_aura_push_direct_unlocked(drvdata, true);
+		if (ret < 0)
+			return ret;
+	}
+	if (asus_aura_zone_has_host_rgb(drvdata, false) &&
+	    drvdata->dldev_lightbar.enabled) {
+		ret = asus_aura_push_direct_unlocked(drvdata, false);
+		if (ret < 0)
+			return ret;
+	}
+	return 0;
+}
+
+/* Fill one chassis zone buffer and push via LampArray (or 0xBC fallback). */
+static int asus_aura_commit_host_rgb_unlocked(struct asus_drvdata *drvdata,
+					      bool lightbar, u8 r, u8 g, u8 b)
+{
+	bool had_valid;
+	int ret;
+
+	if (lightbar) {
+		u8 saved[sizeof(drvdata->lb_direct_buf)];
+
+		had_valid = drvdata->lb_direct_valid;
+		memcpy(saved, drvdata->lb_direct_buf, sizeof(saved));
+		asus_aura_fill_solid(drvdata->lb_direct_buf,
+				     asus_aura_lb_led_count(drvdata), r, g, b);
+		drvdata->lb_direct_valid = true;
+		ret = asus_aura_push_direct_unlocked(drvdata, false);
+		if (ret < 0) {
+			memcpy(drvdata->lb_direct_buf, saved, sizeof(saved));
+			drvdata->lb_direct_valid = had_valid;
+		}
+		return ret;
+	}
+
+	{
+		u8 saved[sizeof(drvdata->kbd_direct_buf)];
+
+		had_valid = drvdata->kbd_direct_valid;
+		memcpy(saved, drvdata->kbd_direct_buf, sizeof(saved));
+		asus_aura_fill_solid(drvdata->kbd_direct_buf,
+				     ROG_STRIX_4ZONE_KBD_LEDS, r, g, b);
+		drvdata->kbd_direct_valid = true;
+		ret = asus_aura_push_direct_unlocked(drvdata, true);
+		if (ret < 0) {
+			memcpy(drvdata->kbd_direct_buf, saved, sizeof(saved));
+			drvdata->kbd_direct_valid = had_valid;
+		}
+		return ret;
+	}
+}
+
+static int asus_aura_restore_lamparray_siblings(struct asus_drvdata *drvdata,
+						bool lightbar)
+{
+	/* Refresh the sibling of the zone that just took firmware control. */
+	if (asus_aura_zone_wants_lamparray(drvdata, lightbar))
+		return asus_aura_push_direct_unlocked(drvdata, lightbar);
+
+	return 0;
+}
+
+static int asus_aura_commit_firmware(struct asus_drvdata *drvdata,
+				     struct led_classdev_dynamic *ldev,
+				     bool lightbar, u8 aura_mode,
+				     u8 r, u8 g, u8 b, u8 r2, u8 g2, u8 b2,
+				     unsigned int speed,
+				     enum dl_direction direction)
+{
+	u8 hw_speed = asus_aura_speed_to_hw(speed);
+	u8 hw_dir = asus_aura_direction_to_hw(direction);
+	int ret;
+
+	/*
+	 * Firmware animations need the MCU Aura engine. Release LampArray
+	 * first (Windows does the same handoff), program 0xb3, then restore
+	 * any sibling that still has a host-RGB frame.
+	 */
+	scoped_guard(mutex, &drvdata->aura_lock) {
+		asus_lamparray_try_init_unlocked(drvdata);
+		if (drvdata->lamparray_count)
+			asus_lamparray_release_unlocked(drvdata);
+	}
+
+	if (lightbar)
+		ret = asus_aura_write_zone_range(drvdata, AURA_ZONE_BAR_LEFT,
+						 AURA_ZONE_BAR_RIGHT, aura_mode,
+						 r, g, b, hw_speed, hw_dir,
+						 r2, g2, b2);
+	else if (drvdata->is_strix_4zone)
+		ret = asus_aura_write_zone_range(drvdata, AURA_ZONE_KEY1,
+						 AURA_ZONE_KEY4, aura_mode,
+						 r, g, b, hw_speed, hw_dir,
+						 r2, g2, b2);
+	else
+		ret = asus_aura_write_zone_effect(drvdata, AURA_ZONE_ALL,
+						  aura_mode, r, g, b, hw_speed,
+						  hw_dir, r2, g2, b2, true);
+	if (ret < 0)
+		return ret;
+
+	scoped_guard(mutex, &drvdata->aura_lock) {
+		if (lightbar)
+			drvdata->lb_direct_valid = false;
+		else
+			drvdata->kbd_direct_valid = false;
+		ret = asus_aura_restore_lamparray_siblings(drvdata, lightbar);
+		if (ret < 0)
+			return ret;
+	}
+
+	asus_aura_mark_effect_set(drvdata, ldev);
+	return 0;
+}
+
 static int asus_aura_commit_effect(struct led_classdev_dynamic *ldev,
 				   const char *name, unsigned int speed,
 				   enum dl_direction direction,
@@ -3020,8 +3780,6 @@ static int asus_aura_commit_effect(struct led_classdev_dynamic *ldev,
 {
 	struct asus_drvdata *drvdata = ldev->driver_data;
 	bool lightbar = asus_aura_is_lightbar(drvdata, ldev);
-	u8 hw_speed = asus_aura_speed_to_hw(speed);
-	u8 hw_dir = asus_aura_direction_to_hw(direction);
 	u8 r = 0, g = 0, b = 0;
 	u8 r2 = 0, g2 = 0, b2 = 0;
 	u8 aura_mode;
@@ -3047,31 +3805,27 @@ static int asus_aura_commit_effect(struct led_classdev_dynamic *ldev,
 		}
 	}
 
-	if (lightbar)
-		ret = asus_aura_write_zone_range(drvdata, AURA_ZONE_BAR_LEFT,
-						 AURA_ZONE_BAR_RIGHT, aura_mode,
-						 r, g, b, hw_speed, hw_dir,
-						 r2, g2, b2);
-	else if (drvdata->is_strix_4zone)
-		ret = asus_aura_write_zone_range(drvdata, AURA_ZONE_KEY1,
-						 AURA_ZONE_KEY4, aura_mode,
-						 r, g, b, hw_speed, hw_dir,
-						 r2, g2, b2);
-	else
-		ret = asus_aura_write_zone_effect(drvdata, AURA_ZONE_ALL,
-						  aura_mode, r, g, b, hw_speed,
-						  hw_dir, r2, g2, b2, true);
-	if (ret < 0)
-		return ret;
+	/*
+	 * Host RGB / static: prefer LampArray when present (do not release).
+	 * "direct" is handled above.
+	 */
+	if (name && !strcmp(name, "static")) {
+		guard(mutex)(&drvdata->aura_lock);
 
-	scoped_guard(mutex, &drvdata->aura_lock) {
-		if (lightbar)
-			drvdata->lb_direct_valid = false;
-		else
-			drvdata->kbd_direct_valid = false;
+		asus_lamparray_try_init_unlocked(drvdata);
+		if (drvdata->lamparray_count) {
+			ret = asus_aura_commit_host_rgb_unlocked(drvdata,
+								 lightbar,
+								 r, g, b);
+			if (ret < 0)
+				return ret;
+			asus_aura_mark_effect_set(drvdata, ldev);
+			return 0;
+		}
 	}
-	asus_aura_mark_effect_set(drvdata, ldev);
-	return 0;
+
+	return asus_aura_commit_firmware(drvdata, ldev, lightbar, aura_mode,
+					 r, g, b, r2, g2, b2, speed, direction);
 }
 
 static int asus_aura_apply_effect(struct led_classdev_dynamic *ldev)
@@ -3220,12 +3974,74 @@ static int asus_aura_set_effect(struct led_classdev_dynamic *ldev,
 static int asus_aura_set_enabled(struct led_classdev_dynamic *ldev, bool enabled)
 {
 	struct asus_drvdata *drvdata = ldev->driver_data;
+	bool lightbar = asus_aura_is_lightbar(drvdata, ldev);
 	int ret;
 
 	ret = asus_aura_sync_power(drvdata, ldev, enabled,
 				   ldev->active_power_states);
-	if (ret < 0 || !enabled)
+	if (ret < 0)
 		return ret;
+
+	if (!enabled) {
+		guard(mutex)(&drvdata->aura_lock);
+
+		if (drvdata->lamparray_controlled ||
+		    (lightbar ? drvdata->lb_direct_valid :
+				drvdata->kbd_direct_valid)) {
+			u8 saved_kbd[sizeof(drvdata->kbd_direct_buf)];
+			u8 saved_lb[sizeof(drvdata->lb_direct_buf)];
+			bool had_kbd = drvdata->kbd_direct_valid;
+			bool had_lb = drvdata->lb_direct_valid;
+
+			if (had_kbd)
+				memcpy(saved_kbd, drvdata->kbd_direct_buf,
+				       sizeof(saved_kbd));
+			if (had_lb)
+				memcpy(saved_lb, drvdata->lb_direct_buf,
+				       sizeof(saved_lb));
+
+			if (lightbar)
+				memset(drvdata->lb_direct_buf, 0,
+				       sizeof(drvdata->lb_direct_buf));
+			else
+				memset(drvdata->kbd_direct_buf, 0,
+				       sizeof(drvdata->kbd_direct_buf));
+
+			ret = asus_aura_push_direct_unlocked(drvdata, !lightbar);
+			if (had_kbd)
+				memcpy(drvdata->kbd_direct_buf, saved_kbd,
+				       sizeof(saved_kbd));
+			if (had_lb)
+				memcpy(drvdata->lb_direct_buf, saved_lb,
+				       sizeof(saved_lb));
+			drvdata->kbd_direct_valid = had_kbd;
+			drvdata->lb_direct_valid = had_lb;
+			if (ret < 0)
+				return ret;
+
+			if (!asus_aura_zone_has_host_rgb(drvdata, lightbar))
+				asus_lamparray_release_unlocked(drvdata);
+		}
+		return 0;
+	}
+
+	/*
+	 * Power on: direct re-pushes the per-LED cache; static re-commits
+	 * from effects_palette; animations use firmware 0xb3.
+	 */
+	if (led_dynamic_effect_is(ldev, "direct")) {
+		bool keyboard = !lightbar;
+
+		guard(mutex)(&drvdata->aura_lock);
+
+		asus_lamparray_try_init_unlocked(drvdata);
+		if (asus_aura_zone_has_host_rgb(drvdata, keyboard)) {
+			ret = asus_aura_push_direct_unlocked(drvdata, keyboard);
+			if (ret < 0)
+				return ret;
+			return 0;
+		}
+	}
 
 	return asus_aura_apply_effect(ldev);
 }
@@ -3291,6 +4107,13 @@ static int asus_aura_brightness_set_blocking(struct led_classdev *cdev,
 	if (ldev == &drvdata->dldev_kbd) {
 		asus_kbd_set_brightness(drvdata->hdev, brightness);
 		drvdata->kbd_backlight_brightness = brightness;
+
+		/*
+		 * Backlight report ba c5 c4 can leave the MCU on a default
+		 * solid red across zones. Re-push LampArray host-RGB frames.
+		 */
+		guard(mutex)(&drvdata->aura_lock);
+		asus_aura_repost_host_rgb_unlocked(drvdata);
 	}
 
 	return 0;
@@ -3517,7 +4340,11 @@ static int asus_init_dynamic_lighting(struct hid_device *hdev)
 	if (ret < 0)
 		hid_warn(hdev, "Failed to wake Aura hardware zones: %d\n", ret);
 
-	kbd_direct = is_per_key || drvdata->is_strix_4zone;
+	scoped_guard(mutex, &drvdata->aura_lock)
+		asus_lamparray_try_init_unlocked(drvdata);
+
+	kbd_direct = is_per_key || drvdata->is_strix_4zone ||
+		     drvdata->lamparray_hdev;
 	ret = asus_aura_get_effect_mask(drvdata, effect_mask);
 	if (ret < 0) {
 		hid_warn(hdev,

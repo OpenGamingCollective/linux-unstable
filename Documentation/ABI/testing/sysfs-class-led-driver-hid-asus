@@ -5,7 +5,17 @@ Contact:	Marco Scardovi <scardracs@disroot.org>
 Contact:	Denis Benato <denis.benato@linux.dev>
 Description:	ASUS Aura keyboard and chassis lightbar Dynamic Lighting nodes.
 		Each node accepts its own effect, palette, and (where
-		supported) direct RGB writes using Aura 0xBC.
+		supported) direct RGB writes.
+
+		Ownership matches Windows Dynamic Lighting / Armoury Crate:
+		when a HID LampArray sibling (Usage Page 0x59) is present,
+		``static`` and ``direct`` on ``asus::keyboard`` /
+		``asus::lightbar`` are host RGB on that interface and do not
+		release LampArray. Firmware animations (breathe, rainbow_*,
+		pulse, ...) use Aura 0xb3/0xb5/0xb4 after releasing LampArray;
+		sibling host-RGB frames are re-pushed afterwards. Without
+		LampArray, ``static`` uses Aura 0xb3 and ``direct`` falls back
+		to Aura 0xBC.
 
 		On asus::keyboard, ``brightness`` is the firmware backlight
 		dimmer and does not gate the zone; ``enabled`` gates the zone
