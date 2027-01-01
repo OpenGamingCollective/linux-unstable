@@ -1,13 +1,16 @@
 What:		/sys/class/leds/asus::keyboard/
+What:		/sys/class/leds/asus::lightbar/
 Date:		November 2026
 Contact:	Marco Scardovi <scardracs@disroot.org>
 Contact:	Denis Benato <denis.benato@linux.dev>
-Description:	ASUS Aura keyboard Dynamic Lighting node. Exposes effect,
-		speed, direction, palette, enabled, and power_states controls
-		using the Aura feature report protocol (0x5d).
+Description:	ASUS Aura keyboard and chassis lightbar Dynamic Lighting nodes.
+		Each node accepts its own effect, palette, and (where
+		supported) direct RGB writes using Aura 0xBC.
 
-		``brightness`` is the firmware backlight dimmer and does not
-		gate the zone; ``enabled`` gates the zone with the power
-		command. Lid and rear-glow protocol bytes follow the keyboard
-		``power_states`` bits. The node is gated on
-		CONFIG_LEDS_CLASS_DYNAMIC.
+		On asus::keyboard, ``brightness`` is the firmware backlight
+		dimmer and does not gate the zone; ``enabled`` gates the zone
+		with the power command. asus::lightbar has no separate firmware
+		dimmer: zone on/off is ``enabled`` only. Lid and rear-glow
+		protocol bytes follow the keyboard ``power_states`` bits. The
+		lightbar node is absent when the device has no chassis
+		lightbar.

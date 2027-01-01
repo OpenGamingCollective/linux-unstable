@@ -71,9 +71,11 @@ MODULE_DESCRIPTION("Asus HID Keyboard and TouchPad");
 #define AURA_CMD_COMMIT			0xb4
 #define AURA_CMD_SET			0xb5
 #define AURA_CMD_ZONE_ENABLE		0xc0
+#define AURA_CMD_DIRECT			0xbc
 #define AURA_CMD_POWER			0xbd
 
 #define AURA_ZONE_ACTIVATE_KEYBOARD	0x00
+#define AURA_ZONE_ACTIVATE_LIGHTBAR	0x01
 
 #define AURA_POWER_CMD_ENABLE		0x01
 
@@ -89,6 +91,10 @@ MODULE_DESCRIPTION("Asus HID Keyboard and TouchPad");
 #define AURA_POWER_MASK_KBD_LOGO_ALL	0xff
 
 /* Power Byte 1: Chassis Lightbar */
+#define AURA_POWER_LB_BOOT		BIT(1)
+#define AURA_POWER_LB_AWAKE		BIT(2)
+#define AURA_POWER_LB_SLEEP		BIT(3)
+#define AURA_POWER_LB_SHUTDOWN		BIT(4)
 #define AURA_POWER_MASK_LIGHTBAR_ALL	0x1f
 
 /* Power Byte 2: Lid Display Bezel / Lid segments */
@@ -111,6 +117,10 @@ MODULE_DESCRIPTION("Asus HID Keyboard and TouchPad");
 #define AURA_ZONE_KEY2			0x02
 #define AURA_ZONE_KEY3			0x03
 #define AURA_ZONE_KEY4			0x04
+#define AURA_ZONE_BAR_LEFT		0x06
+#define AURA_ZONE_BAR_RIGHT		0x07
+#define AURA_ZONE_KEYBOARD_CHANNEL	0x01
+#define AURA_ZONE_LIGHTBAR_CHANNEL	0x04
 
 #define AURA_EFFECT_STATIC		0x00
 #define AURA_EFFECT_BREATHING		0x01
@@ -128,6 +138,28 @@ MODULE_DESCRIPTION("Asus HID Keyboard and TouchPad");
 #define AURA_SPEED_SLOW			0xe1
 #define AURA_SPEED_MED			0xeb
 #define AURA_SPEED_FAST			0xf5
+
+#define ROG_STRIX_LEDS_PER_PKT		16
+#define ROG_STRIX_PERKEY_FULL_PKTS	10
+#define ROG_STRIX_PERKEY_FINAL_PKT_LEDS	8
+#define ROG_STRIX_DIRECT_LEDS \
+	((ROG_STRIX_PERKEY_FULL_PKTS * ROG_STRIX_LEDS_PER_PKT) + \
+	 ROG_STRIX_PERKEY_FINAL_PKT_LEDS)
+#define ROG_STRIX_LIGHTBAR_LEDS		12
+#define ROG_STRIX_LIGHTBAR_BUF_SIZE	(ROG_STRIX_LIGHTBAR_LEDS * 3)
+#define ROG_STRIX_4ZONE_KBD_LEDS	4
+#define ROG_STRIX_4ZONE_KBD_BUF_SIZE	(ROG_STRIX_4ZONE_KBD_LEDS * 3)
+#define ROG_STRIX_4ZONE_LIGHTBAR_LEDS	6
+#define ROG_STRIX_4ZONE_LIGHTBAR_BUF_SIZE \
+					(ROG_STRIX_4ZONE_LIGHTBAR_LEDS * 3)
+#define ROG_STRIX_4ZONE_DIRECT_KBD_OFFSET	9
+#define ROG_STRIX_4ZONE_DIRECT_LB_OFFSET	27
+#define ROG_STRIX_PERKEY_DIRECT_PAYLOAD_OFFSET	9
+
+#define AURA_DIRECT_FRAME_PERKEY	0x00
+#define AURA_DIRECT_FRAME_ZONED		0x01
+#define AURA_DIRECT_ROUTING_DEFAULT	0x01
+#define AURA_DIRECT_CHUNK_FLAG		0x01
 
 /* Spurious HID codes sent by QUIRK_ROG_NKEY_KEYBOARD devices */
 #define ASUS_SPURIOUS_CODE_0XEA 0xea
@@ -262,12 +294,19 @@ struct asus_drvdata {
 	u8 aura_write_5d;
 	u8 aura_write_5e;
 	bool kbd_power_on;
+	bool lb_power_on;
 	u32 kbd_power_states;
+	u32 lb_power_states;
 	struct led_classdev_dynamic dldev_kbd;
+	struct led_classdev_dynamic dldev_lightbar;
 	struct dl_rgb kbd_palette[2];
+	struct dl_rgb lightbar_palette[2];
 	const char *effects_kbd[ASUS_AURA_MAX_EFFECTS];
+	const char *effects_lightbar[ASUS_AURA_MAX_EFFECTS];
 	bool has_dldev_kbd;
+	bool has_dldev_lightbar;
 	bool kbd_effect_set;
+	bool lightbar_effect_set;
 	bool boot_effect_valid;
 	u8 boot_zone;
 	u8 boot_mode;
@@ -280,6 +319,11 @@ struct asus_drvdata {
 	u8 boot_speed;
 	u8 boot_direction;
 	bool is_strix_4zone;
+	bool has_lightbar;
+	u8 kbd_direct_buf[ROG_STRIX_4ZONE_KBD_BUF_SIZE];
+	u8 lb_direct_buf[ROG_STRIX_LIGHTBAR_BUF_SIZE];
+	bool kbd_direct_valid;
+	bool lb_direct_valid;
 #endif
 };
 
@@ -1718,7 +1762,7 @@ static int __maybe_unused asus_resume(struct hid_device *hdev)
 
 #if IS_REACHABLE(CONFIG_LEDS_CLASS_DYNAMIC)
 	asus_retry_dynamic_lighting(hdev);
-	if (drvdata->has_dldev_kbd)
+	if (drvdata->has_dldev_kbd || drvdata->has_dldev_lightbar)
 		asus_aura_restore(drvdata);
 #endif
 
@@ -1742,7 +1786,7 @@ static int __maybe_unused asus_reset_resume(struct hid_device *hdev)
 
 #if IS_REACHABLE(CONFIG_LEDS_CLASS_DYNAMIC)
 	asus_retry_dynamic_lighting(hdev);
-	if (drvdata->has_dldev_kbd)
+	if (drvdata->has_dldev_kbd || drvdata->has_dldev_lightbar)
 		asus_aura_restore(drvdata);
 #endif
 
@@ -2453,7 +2497,8 @@ static const struct asus_aura_effect_entry asus_aura_effect_map[] = {
 };
 
 static unsigned int asus_aura_fill_effects(const char **dst,
-					   const u8 *effect_mask)
+					   const u8 *effect_mask,
+					   bool direct_capable)
 {
 	unsigned int i, n = 0;
 	u16 mask = effect_mask ? (effect_mask[0] | ((u16)effect_mask[1] << 8))
@@ -2463,6 +2508,8 @@ static unsigned int asus_aura_fill_effects(const char **dst,
 		if (mask & asus_aura_effect_map[i].cap_bit)
 			dst[n++] = asus_aura_effect_map[i].name;
 	}
+	if (direct_capable)
+		dst[n++] = "direct";
 
 	return n;
 }
@@ -2590,7 +2637,7 @@ static void asus_aura_capture_boot_effect(struct hid_device *hdev)
 		return;
 
 	if (ret < 13 || buf[1] != AURA_CMD_SET_EFFECT ||
-	    buf[2] > AURA_ZONE_KEY4 ||
+	    buf[2] > AURA_ZONE_BAR_RIGHT ||
 	    !asus_aura_hw_mode_known(buf[3]) ||
 	    !asus_aura_speed_known(buf[7]))
 		return;
@@ -2628,6 +2675,18 @@ static int asus_aura_activate_zone(struct asus_drvdata *drvdata, u8 zone)
 	return asus_aura_activate_zone_unlocked(drvdata, zone);
 }
 
+static int asus_aura_activate_zones(struct asus_drvdata *drvdata)
+{
+	int ret;
+
+	ret = asus_aura_activate_zone(drvdata, AURA_ZONE_ACTIVATE_KEYBOARD);
+	if (ret < 0)
+		return ret;
+	if (drvdata->has_lightbar)
+		return asus_aura_activate_zone(drvdata, AURA_ZONE_ACTIVATE_LIGHTBAR);
+	return 0;
+}
+
 static int asus_aura_wake_all_zones(struct asus_drvdata *drvdata)
 {
 	u8 buf_pwr[AURA_FEATURE_REPORT_SIZE] = {
@@ -2647,7 +2706,7 @@ static int asus_aura_wake_all_zones(struct asus_drvdata *drvdata)
 	if (ret < 0)
 		return ret;
 
-	return asus_aura_activate_zone(drvdata, AURA_ZONE_ACTIVATE_KEYBOARD);
+	return asus_aura_activate_zones(drvdata);
 }
 
 static int asus_aura_write_zone_effect(struct asus_drvdata *drvdata, u8 zone,
@@ -2658,6 +2717,12 @@ static int asus_aura_write_zone_effect(struct asus_drvdata *drvdata, u8 zone,
 {
 	u8 buf[AURA_FEATURE_REPORT_SIZE] = { 0 };
 	int ret;
+
+	if (zone == AURA_ZONE_BAR_LEFT || zone == AURA_ZONE_BAR_RIGHT) {
+		ret = asus_aura_activate_zone(drvdata, AURA_ZONE_ACTIVATE_LIGHTBAR);
+		if (ret < 0)
+			return ret;
+	}
 
 	buf[0] = FEATURE_KBD_LED_REPORT_ID1;
 	buf[1] = AURA_CMD_SET_EFFECT;
@@ -2703,6 +2768,250 @@ static int asus_aura_write_zone_range(struct asus_drvdata *drvdata,
 	return asus_aura_commit(drvdata);
 }
 
+static unsigned int asus_aura_lb_led_count(struct asus_drvdata *drvdata)
+{
+	return drvdata->is_strix_4zone ? ROG_STRIX_4ZONE_LIGHTBAR_LEDS :
+					 ROG_STRIX_LIGHTBAR_LEDS;
+}
+
+static bool asus_aura_is_lightbar(struct asus_drvdata *drvdata,
+				  struct led_classdev_dynamic *ldev)
+{
+	return ldev == &drvdata->dldev_lightbar;
+}
+
+static void asus_aura_fill_solid(u8 *buf, unsigned int nleds,
+				 u8 r, u8 g, u8 b)
+{
+	unsigned int i;
+
+	for (i = 0; i < nleds; i++) {
+		buf[i * 3 + 0] = r;
+		buf[i * 3 + 1] = g;
+		buf[i * 3 + 2] = b;
+	}
+}
+
+static int asus_aura_write_4zone_direct_bc_unlocked(struct asus_drvdata *drvdata)
+{
+	u8 buf[AURA_FEATURE_REPORT_SIZE];
+
+	memset(buf, 0, sizeof(buf));
+	buf[0] = FEATURE_KBD_LED_REPORT_ID1;
+	buf[1] = AURA_CMD_DIRECT;
+	buf[2] = AURA_DIRECT_FRAME_ZONED;
+	buf[3] = AURA_DIRECT_ROUTING_DEFAULT;
+	buf[4] = AURA_ZONE_LIGHTBAR_CHANNEL;
+	if (drvdata->kbd_direct_valid)
+		memcpy(&buf[ROG_STRIX_4ZONE_DIRECT_KBD_OFFSET],
+		       drvdata->kbd_direct_buf,
+		       sizeof(drvdata->kbd_direct_buf));
+	if (drvdata->lb_direct_valid)
+		memcpy(&buf[ROG_STRIX_4ZONE_DIRECT_LB_OFFSET],
+		       drvdata->lb_direct_buf,
+		       ROG_STRIX_4ZONE_LIGHTBAR_BUF_SIZE);
+
+	return asus_aura_set_feature_unlocked(drvdata, buf, sizeof(buf));
+}
+
+static int asus_aura_push_direct_unlocked(struct asus_drvdata *drvdata,
+					  bool keyboard)
+{
+	u8 buf[AURA_FEATURE_REPORT_SIZE];
+	size_t payload_len;
+
+	if (keyboard ? !drvdata->kbd_direct_valid : !drvdata->lb_direct_valid)
+		return 0;
+
+	if (drvdata->is_strix_4zone)
+		return asus_aura_write_4zone_direct_bc_unlocked(drvdata);
+
+	/* Per-key keyboard frames are not retained in kbd_direct_buf. */
+	if (keyboard)
+		return 0;
+
+	payload_len = min_t(size_t, asus_aura_lb_led_count(drvdata) * 3,
+			    ROG_STRIX_LIGHTBAR_BUF_SIZE);
+
+	memset(buf, 0, sizeof(buf));
+	buf[0] = FEATURE_KBD_LED_REPORT_ID1;
+	buf[1] = AURA_CMD_DIRECT;
+	buf[2] = AURA_DIRECT_FRAME_PERKEY;
+	buf[3] = AURA_DIRECT_ROUTING_DEFAULT;
+	buf[4] = AURA_ZONE_LIGHTBAR_CHANNEL;
+	buf[5] = AURA_DIRECT_CHUNK_FLAG;
+	buf[6] = 0x00;
+	buf[7] = (u8)(payload_len / 3);
+	memcpy(&buf[ROG_STRIX_PERKEY_DIRECT_PAYLOAD_OFFSET],
+	       drvdata->lb_direct_buf, payload_len);
+
+	return asus_aura_set_feature_unlocked(drvdata, buf, sizeof(buf));
+}
+
+static int asus_aura_strix_write_direct(struct asus_drvdata *drvdata,
+					const u8 *buffer, size_t size)
+{
+	u8 buf[AURA_FEATURE_REPORT_SIZE];
+	unsigned int i;
+	int ret;
+
+	guard(mutex)(&drvdata->aura_lock);
+
+	if (drvdata->is_strix_4zone) {
+		unsigned int leds = min_t(size_t, size / 3,
+					  ROG_STRIX_4ZONE_KBD_LEDS);
+		u8 prev_buf[sizeof(drvdata->kbd_direct_buf)];
+		bool prev_valid = drvdata->kbd_direct_valid;
+
+		memcpy(prev_buf, drvdata->kbd_direct_buf, sizeof(prev_buf));
+		if (buffer != drvdata->kbd_direct_buf)
+			memcpy(drvdata->kbd_direct_buf, buffer, leds * 3);
+		drvdata->kbd_direct_valid = true;
+		ret = asus_aura_write_4zone_direct_bc_unlocked(drvdata);
+		if (ret < 0) {
+			memcpy(drvdata->kbd_direct_buf, prev_buf,
+			       sizeof(prev_buf));
+			drvdata->kbd_direct_valid = prev_valid;
+		}
+		return ret;
+	}
+
+	if (size < ROG_STRIX_DIRECT_LEDS * 3)
+		return -EINVAL;
+
+	for (i = 0; i < ROG_STRIX_DIRECT_LEDS; i += ROG_STRIX_LEDS_PER_PKT) {
+		unsigned int leds = min_t(unsigned int,
+					  ROG_STRIX_DIRECT_LEDS - i,
+					  ROG_STRIX_LEDS_PER_PKT);
+		size_t payload_len = leds * 3;
+
+		memset(buf, 0, sizeof(buf));
+		buf[0] = FEATURE_KBD_LED_REPORT_ID1;
+		buf[1] = AURA_CMD_DIRECT;
+		buf[2] = AURA_DIRECT_FRAME_PERKEY;
+		buf[3] = AURA_DIRECT_ROUTING_DEFAULT;
+		buf[4] = AURA_ZONE_KEYBOARD_CHANNEL;
+		buf[5] = AURA_DIRECT_CHUNK_FLAG;
+		buf[6] = (u8)i;
+		buf[7] = (u8)leds;
+		buf[8] = 0x00;
+		memcpy(&buf[ROG_STRIX_PERKEY_DIRECT_PAYLOAD_OFFSET],
+		       buffer + (i * 3), payload_len);
+
+		ret = asus_aura_set_feature_unlocked(drvdata, buf, sizeof(buf));
+		if (ret < 0)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int asus_aura_strix_set_direct(struct led_classdev_dynamic *ldev,
+				      const u8 *buffer, size_t size)
+{
+	struct asus_drvdata *drvdata = ldev->driver_data;
+	int ret;
+
+	if (size != ldev->led_count * 3)
+		return -EINVAL;
+
+	if (!led_dynamic_effect_is(ldev, "direct")) {
+		ret = asus_aura_activate_zone(drvdata, AURA_ZONE_ACTIVATE_KEYBOARD);
+		if (ret < 0)
+			return ret;
+	}
+
+	return asus_aura_strix_write_direct(drvdata, buffer, size);
+}
+
+static int asus_aura_lightbar_write_packet(struct asus_drvdata *drvdata,
+					   const u8 *buffer, size_t size)
+{
+	u8 buf[AURA_FEATURE_REPORT_SIZE];
+	u8 prev_buf[sizeof(drvdata->lb_direct_buf)];
+	bool prev_valid;
+	size_t payload_len;
+	int ret;
+
+	guard(mutex)(&drvdata->aura_lock);
+
+	prev_valid = drvdata->lb_direct_valid;
+	memcpy(prev_buf, drvdata->lb_direct_buf, sizeof(prev_buf));
+
+	if (drvdata->is_strix_4zone) {
+		unsigned int leds = min_t(size_t, size / 3,
+					  ROG_STRIX_4ZONE_LIGHTBAR_LEDS);
+
+		if (buffer != drvdata->lb_direct_buf)
+			memcpy(drvdata->lb_direct_buf, buffer, leds * 3);
+		drvdata->lb_direct_valid = true;
+		ret = asus_aura_write_4zone_direct_bc_unlocked(drvdata);
+		if (ret < 0) {
+			memcpy(drvdata->lb_direct_buf, prev_buf,
+			       sizeof(prev_buf));
+			drvdata->lb_direct_valid = prev_valid;
+		}
+		return ret;
+	}
+
+	payload_len = min_t(size_t, size, ROG_STRIX_LIGHTBAR_BUF_SIZE);
+
+	/*
+	 * Per-Key models use buf[2] = 0x00 (chunked packet), so the MCU
+	 * expects valid chunk headers in bytes 5-7. Without them it reads
+	 * "0 LEDs to update" and silently drops the packet.
+	 */
+	memset(buf, 0, sizeof(buf));
+	buf[0] = FEATURE_KBD_LED_REPORT_ID1;
+	buf[1] = AURA_CMD_DIRECT;
+	buf[2] = AURA_DIRECT_FRAME_PERKEY;
+	buf[3] = AURA_DIRECT_ROUTING_DEFAULT;
+	buf[4] = AURA_ZONE_LIGHTBAR_CHANNEL;
+	buf[5] = AURA_DIRECT_CHUNK_FLAG;
+	buf[6] = 0x00;
+	buf[7] = (u8)(payload_len / 3);
+
+	if (buffer != drvdata->lb_direct_buf)
+		memcpy(drvdata->lb_direct_buf, buffer, payload_len);
+	drvdata->lb_direct_valid = true;
+	memcpy(&buf[ROG_STRIX_PERKEY_DIRECT_PAYLOAD_OFFSET],
+	       drvdata->lb_direct_buf, payload_len);
+
+	ret = asus_aura_set_feature_unlocked(drvdata, buf, sizeof(buf));
+	if (ret < 0) {
+		memcpy(drvdata->lb_direct_buf, prev_buf, sizeof(prev_buf));
+		drvdata->lb_direct_valid = prev_valid;
+	}
+	return ret;
+}
+
+static int asus_aura_lightbar_set_direct(struct led_classdev_dynamic *ldev,
+					 const u8 *buffer, size_t size)
+{
+	struct asus_drvdata *drvdata = ldev->driver_data;
+	int ret;
+
+	if (size != ldev->led_count * 3)
+		return -EINVAL;
+
+	if (!led_dynamic_effect_is(ldev, "direct")) {
+		ret = asus_aura_activate_zone(drvdata, AURA_ZONE_ACTIVATE_LIGHTBAR);
+		if (ret < 0)
+			return ret;
+	}
+
+	return asus_aura_lightbar_write_packet(drvdata, buffer, size);
+}
+
+static void asus_aura_mark_effect_set(struct asus_drvdata *drvdata,
+				      struct led_classdev_dynamic *ldev)
+{
+	if (ldev == &drvdata->dldev_kbd)
+		drvdata->kbd_effect_set = true;
+	else if (ldev == &drvdata->dldev_lightbar)
+		drvdata->lightbar_effect_set = true;
+}
+
 static int asus_aura_commit_effect(struct led_classdev_dynamic *ldev,
 				   const char *name, unsigned int speed,
 				   enum dl_direction direction,
@@ -2710,12 +3019,19 @@ static int asus_aura_commit_effect(struct led_classdev_dynamic *ldev,
 				   unsigned int num_entries)
 {
 	struct asus_drvdata *drvdata = ldev->driver_data;
+	bool lightbar = asus_aura_is_lightbar(drvdata, ldev);
 	u8 hw_speed = asus_aura_speed_to_hw(speed);
 	u8 hw_dir = asus_aura_direction_to_hw(direction);
 	u8 r = 0, g = 0, b = 0;
 	u8 r2 = 0, g2 = 0, b2 = 0;
 	u8 aura_mode;
 	int ret;
+
+	if (name && !strcmp(name, "direct")) {
+		guard(mutex)(&drvdata->aura_lock);
+
+		return asus_aura_push_direct_unlocked(drvdata, !lightbar);
+	}
 
 	if (asus_aura_lookup_mode(name, &aura_mode))
 		return -EINVAL;
@@ -2731,7 +3047,12 @@ static int asus_aura_commit_effect(struct led_classdev_dynamic *ldev,
 		}
 	}
 
-	if (drvdata->is_strix_4zone)
+	if (lightbar)
+		ret = asus_aura_write_zone_range(drvdata, AURA_ZONE_BAR_LEFT,
+						 AURA_ZONE_BAR_RIGHT, aura_mode,
+						 r, g, b, hw_speed, hw_dir,
+						 r2, g2, b2);
+	else if (drvdata->is_strix_4zone)
 		ret = asus_aura_write_zone_range(drvdata, AURA_ZONE_KEY1,
 						 AURA_ZONE_KEY4, aura_mode,
 						 r, g, b, hw_speed, hw_dir,
@@ -2743,7 +3064,13 @@ static int asus_aura_commit_effect(struct led_classdev_dynamic *ldev,
 	if (ret < 0)
 		return ret;
 
-	drvdata->kbd_effect_set = true;
+	scoped_guard(mutex, &drvdata->aura_lock) {
+		if (lightbar)
+			drvdata->lb_direct_valid = false;
+		else
+			drvdata->kbd_direct_valid = false;
+	}
+	asus_aura_mark_effect_set(drvdata, ldev);
 	return 0;
 }
 
@@ -2758,16 +3085,21 @@ static void asus_aura_restore(struct asus_drvdata *drvdata)
 {
 	int ret;
 
-	ret = asus_aura_activate_zone(drvdata, AURA_ZONE_ACTIVATE_KEYBOARD);
+	ret = asus_aura_activate_zones(drvdata);
 	if (ret < 0)
-		hid_warn(drvdata->hdev, "Failed to activate Aura zone: %d\n", ret);
+		hid_warn(drvdata->hdev, "Failed to activate Aura zones: %d\n", ret);
 
-	if (!drvdata->kbd_effect_set)
+	if (!drvdata->kbd_effect_set && !drvdata->lightbar_effect_set &&
+	    !drvdata->kbd_direct_valid && !drvdata->lb_direct_valid)
 		return;
 
 	if (drvdata->has_dldev_kbd) {
 		scoped_guard(mutex, &drvdata->dldev_kbd.lock) {
-			if (drvdata->dldev_kbd.enabled) {
+			if (drvdata->dldev_kbd.enabled &&
+			    ((led_dynamic_effect_is(&drvdata->dldev_kbd, "direct") &&
+			      drvdata->kbd_direct_valid) ||
+			     (!led_dynamic_effect_is(&drvdata->dldev_kbd, "direct") &&
+			      drvdata->kbd_effect_set))) {
 				ret = asus_aura_apply_effect(&drvdata->dldev_kbd);
 				if (ret < 0)
 					hid_warn(drvdata->hdev,
@@ -2776,17 +3108,33 @@ static void asus_aura_restore(struct asus_drvdata *drvdata)
 			}
 		}
 	}
+	if (drvdata->has_dldev_lightbar) {
+		scoped_guard(mutex, &drvdata->dldev_lightbar.lock) {
+			if (drvdata->dldev_lightbar.enabled &&
+			    ((led_dynamic_effect_is(&drvdata->dldev_lightbar, "direct") &&
+			      drvdata->lb_direct_valid) ||
+			     (!led_dynamic_effect_is(&drvdata->dldev_lightbar, "direct") &&
+			      drvdata->lightbar_effect_set))) {
+				ret = asus_aura_apply_effect(&drvdata->dldev_lightbar);
+				if (ret < 0)
+					hid_warn(drvdata->hdev,
+						 "Failed to restore lightbar effect: %d\n",
+						 ret);
+			}
+		}
+	}
 }
 
 static int asus_aura_write_power_unlocked(struct asus_drvdata *drvdata,
-					  u8 kbd_logo, u8 lid, u8 rear)
+					  u8 kbd_logo, u8 lightbar,
+					  u8 lid, u8 rear)
 {
 	u8 buf[AURA_FEATURE_REPORT_SIZE] = {
 		FEATURE_KBD_LED_REPORT_ID1,
 		AURA_CMD_POWER,
 		AURA_POWER_CMD_ENABLE,
 		kbd_logo,
-		0,
+		drvdata->has_lightbar ? lightbar : 0,
 		lid,
 		rear,
 	};
@@ -2798,15 +3146,24 @@ static int asus_aura_sync_power(struct asus_drvdata *drvdata,
 				struct led_classdev_dynamic *which,
 				bool enabled, u32 states)
 {
-	bool prev_on = drvdata->kbd_power_on;
-	u32 prev_states = drvdata->kbd_power_states;
-	u8 kbd_logo = 0, lid = AURA_POWER_LID_PERSISTENCE, rear = 0;
+	bool prev_on = false;
+	u32 prev_states = 0;
+	u8 kbd_logo = 0, lightbar = 0, lid = AURA_POWER_LID_PERSISTENCE, rear = 0;
 	int ret;
 
 	guard(mutex)(&drvdata->aura_lock);
 
-	drvdata->kbd_power_on = enabled;
-	drvdata->kbd_power_states = states;
+	if (which == &drvdata->dldev_kbd) {
+		prev_on = drvdata->kbd_power_on;
+		prev_states = drvdata->kbd_power_states;
+		drvdata->kbd_power_on = enabled;
+		drvdata->kbd_power_states = states;
+	} else if (which == &drvdata->dldev_lightbar) {
+		prev_on = drvdata->lb_power_on;
+		prev_states = drvdata->lb_power_states;
+		drvdata->lb_power_on = enabled;
+		drvdata->lb_power_states = states;
+	}
 
 	if (drvdata->kbd_power_on) {
 		kbd_logo = asus_aura_map_power_bits(drvdata->kbd_power_states,
@@ -2825,11 +3182,23 @@ static int asus_aura_sync_power(struct asus_drvdata *drvdata,
 						AURA_POWER_REAR_SLEEP,
 						AURA_POWER_REAR_SHUTDOWN);
 	}
+	if (drvdata->lb_power_on)
+		lightbar = asus_aura_map_power_bits(drvdata->lb_power_states,
+						    AURA_POWER_LB_BOOT,
+						    AURA_POWER_LB_AWAKE,
+						    AURA_POWER_LB_SLEEP,
+						    AURA_POWER_LB_SHUTDOWN);
 
-	ret = asus_aura_write_power_unlocked(drvdata, kbd_logo, lid, rear);
+	ret = asus_aura_write_power_unlocked(drvdata, kbd_logo, lightbar,
+					     lid, rear);
 	if (ret < 0) {
-		drvdata->kbd_power_on = prev_on;
-		drvdata->kbd_power_states = prev_states;
+		if (which == &drvdata->dldev_kbd) {
+			drvdata->kbd_power_on = prev_on;
+			drvdata->kbd_power_states = prev_states;
+		} else if (which == &drvdata->dldev_lightbar) {
+			drvdata->lb_power_on = prev_on;
+			drvdata->lb_power_states = prev_states;
+		}
 	}
 	return ret;
 }
@@ -2939,9 +3308,13 @@ static int asus_aura_brightness_set_blocking(struct led_classdev *cdev,
 }
 
 static const struct led_dynamic_ops asus_aura_ops =
-	ASUS_AURA_DYNAMIC_OPS(NULL);
+	ASUS_AURA_DYNAMIC_OPS(asus_aura_strix_set_direct);
 
-static int asus_aura_discover(struct asus_drvdata *drvdata, bool *is_strix_4zone)
+static const struct led_dynamic_ops asus_aura_lightbar_ops =
+	ASUS_AURA_DYNAMIC_OPS(asus_aura_lightbar_set_direct);
+
+static int asus_aura_discover(struct asus_drvdata *drvdata, bool *has_lightbar,
+			      bool *is_strix_4zone, bool *is_per_key)
 {
 	u8 buf[AURA_FEATURE_REPORT_SIZE] = {
 		FEATURE_KBD_LED_REPORT_ID1,
@@ -2953,12 +3326,15 @@ static int asus_aura_discover(struct asus_drvdata *drvdata, bool *is_strix_4zone
 	};
 	int ret;
 
+	*has_lightbar = false;
 	*is_strix_4zone = false;
+	*is_per_key = false;
 
 	/*
 	 * Query hardware configuration via Report 0x5D opcode 0x05.
 	 * Byte 9 describes the keyboard layout class (0x02 = 4-zone,
-	 * 0x03 = per-key).
+	 * 0x03 = per-key) and byte 13 is the physical-region bitmap
+	 * (bit 1 = lightbar).
 	 */
 	ret = asus_aura_set_feature(drvdata, buf, sizeof(buf));
 	if (ret < 0)
@@ -2977,6 +3353,8 @@ static int asus_aura_discover(struct asus_drvdata *drvdata, bool *is_strix_4zone
 		return -ENODEV;
 
 	*is_strix_4zone = (buf[9] == 0x02);
+	*is_per_key = (buf[9] == 0x03);
+	*has_lightbar = !!(buf[13] & 0x02);
 	return 0;
 }
 
@@ -3075,25 +3453,54 @@ static bool asus_aura_adopt_boot_effect(struct asus_drvdata *drvdata)
 	u8 zone = drvdata->boot_zone;
 	bool kbd = zone == AURA_ZONE_ALL ||
 		   (zone >= AURA_ZONE_KEY1 && zone <= AURA_ZONE_KEY4);
+	bool lightbar = zone == AURA_ZONE_ALL ||
+			zone == AURA_ZONE_BAR_LEFT ||
+			zone == AURA_ZONE_BAR_RIGHT;
+	bool any = false;
 
 	if (kbd && drvdata->dldev_kbd.palette &&
 	    asus_aura_adopt_node(drvdata, &drvdata->dldev_kbd)) {
 		drvdata->kbd_effect_set = true;
-		return true;
+		any = true;
 	}
 
-	return false;
+	if (lightbar && drvdata->dldev_lightbar.palette &&
+	    asus_aura_adopt_node(drvdata, &drvdata->dldev_lightbar)) {
+		drvdata->lightbar_effect_set = true;
+		any = true;
+	}
+
+	if (kbd && drvdata->kbd_effect_set) {
+		asus_aura_fill_solid(drvdata->kbd_direct_buf,
+				     ROG_STRIX_4ZONE_KBD_LEDS,
+				     drvdata->boot_r, drvdata->boot_g,
+				     drvdata->boot_b);
+		drvdata->kbd_direct_valid = true;
+	}
+	if (lightbar && drvdata->lightbar_effect_set) {
+		asus_aura_fill_solid(drvdata->lb_direct_buf,
+				     asus_aura_lb_led_count(drvdata),
+				     drvdata->boot_r, drvdata->boot_g,
+				     drvdata->boot_b);
+		drvdata->lb_direct_valid = true;
+	}
+
+	return any;
 }
 
 static int asus_init_dynamic_lighting(struct hid_device *hdev)
 {
 	struct asus_drvdata *drvdata = hid_get_drvdata(hdev);
-	unsigned int kbd_n;
+	unsigned int kbd_n, lightbar_n;
 	u8 effect_mask[2];
 	const u8 *mask = NULL;
+	bool has_lightbar = false;
+	bool is_per_key = false;
+	bool kbd_direct;
 	int ret;
 
-	ret = asus_aura_discover(drvdata, &drvdata->is_strix_4zone);
+	ret = asus_aura_discover(drvdata, &has_lightbar,
+				 &drvdata->is_strix_4zone, &is_per_key);
 	if (ret == -ENODEV) {
 		hid_info(hdev,
 			 "Aura discover returned -ENODEV; skipping Dynamic Lighting\n");
@@ -3104,10 +3511,13 @@ static int asus_init_dynamic_lighting(struct hid_device *hdev)
 		return 0;
 	}
 
+	drvdata->has_lightbar = has_lightbar;
+
 	ret = asus_aura_wake_all_zones(drvdata);
 	if (ret < 0)
 		hid_warn(hdev, "Failed to wake Aura hardware zones: %d\n", ret);
 
+	kbd_direct = is_per_key || drvdata->is_strix_4zone;
 	ret = asus_aura_get_effect_mask(drvdata, effect_mask);
 	if (ret < 0) {
 		hid_warn(hdev,
@@ -3119,13 +3529,38 @@ static int asus_init_dynamic_lighting(struct hid_device *hdev)
 			 effect_mask[0], effect_mask[1]);
 	}
 
-	kbd_n = asus_aura_fill_effects(drvdata->effects_kbd, mask);
+	kbd_n = asus_aura_fill_effects(drvdata->effects_kbd, mask, kbd_direct);
+	lightbar_n = asus_aura_fill_effects(drvdata->effects_lightbar, mask,
+					    has_lightbar);
+
 	asus_aura_dldev_init(&drvdata->dldev_kbd, drvdata, "asus::keyboard",
 			     &asus_aura_ops, drvdata->effects_kbd, kbd_n,
 			     drvdata->kbd_palette);
-	drvdata->dldev_kbd.zone_type = "keyboard";
 	drvdata->kbd_power_on = true;
 	drvdata->kbd_power_states = DL_POWER_STATE_ALL;
+	if (kbd_direct) {
+		drvdata->dldev_kbd.zone_type = drvdata->is_strix_4zone ?
+			"keyboard" : "keyboard_per_key";
+		drvdata->dldev_kbd.led_count = drvdata->is_strix_4zone ?
+			ROG_STRIX_4ZONE_KBD_LEDS : ROG_STRIX_DIRECT_LEDS;
+	} else {
+		drvdata->dldev_kbd.zone_type = "keyboard";
+	}
+
+	if (has_lightbar) {
+		asus_aura_dldev_init(&drvdata->dldev_lightbar, drvdata,
+				     "asus::lightbar",
+				     &asus_aura_lightbar_ops,
+				     drvdata->effects_lightbar, lightbar_n,
+				     drvdata->lightbar_palette);
+		drvdata->dldev_lightbar.zone_type = "lightbar";
+		drvdata->dldev_lightbar.led_count = asus_aura_lb_led_count(drvdata);
+		drvdata->dldev_lightbar.cdev.brightness_set_blocking = NULL;
+		drvdata->dldev_lightbar.cdev.max_brightness = 1;
+		drvdata->dldev_lightbar.cdev.brightness = 1;
+		drvdata->lb_power_on = true;
+		drvdata->lb_power_states = DL_POWER_STATE_ALL;
+	}
 
 	/*
 	 * Adopt or keep the default palette before sysfs exists, so a
@@ -3141,10 +3576,22 @@ static int asus_init_dynamic_lighting(struct hid_device *hdev)
 	}
 	drvdata->has_dldev_kbd = true;
 
-	hid_info(hdev, "Registered dynamic lighting zones: kbd=%d\n",
-		 drvdata->has_dldev_kbd);
+	if (has_lightbar) {
+		ret = devm_led_classdev_dynamic_register(&hdev->dev,
+							 &drvdata->dldev_lightbar);
+		if (ret < 0)
+			hid_warn(hdev,
+				 "Failed to register lightbar dynamic lighting: %d\n",
+				 ret);
+		else
+			drvdata->has_dldev_lightbar = true;
+	}
 
-	if (drvdata->boot_effect_valid && drvdata->kbd_effect_set)
+	hid_info(hdev, "Registered dynamic lighting zones: kbd=%d, lightbar=%d\n",
+		 drvdata->has_dldev_kbd, drvdata->has_dldev_lightbar);
+
+	if (drvdata->boot_effect_valid &&
+	    (drvdata->kbd_effect_set || drvdata->lightbar_effect_set))
 		hid_info(hdev, "Preserving programmed Aura effect\n");
 	else
 		hid_info(hdev, "Leaving Aura controller state unchanged\n");
@@ -3179,6 +3626,11 @@ static void asus_unregister_dynamic_lighting(struct hid_device *hdev)
 {
 	struct asus_drvdata *drvdata = hid_get_drvdata(hdev);
 
+	if (drvdata->has_dldev_lightbar) {
+		drvdata->has_dldev_lightbar = false;
+		devm_led_classdev_dynamic_unregister(&hdev->dev,
+						     &drvdata->dldev_lightbar);
+	}
 	if (drvdata->has_dldev_kbd) {
 		drvdata->has_dldev_kbd = false;
 		devm_led_classdev_dynamic_unregister(&hdev->dev,
