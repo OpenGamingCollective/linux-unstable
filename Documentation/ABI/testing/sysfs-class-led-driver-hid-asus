@@ -61,3 +61,15 @@ Description:	ASUS AniMe Matrix Dynamic Lighting node (USB 0x193b when
 		``led_count`` matches the board layout (GA401, GA402, GU604,
 		G635L, G835L). Unknown AniMe boards use a GA402-like
 		three-pane layout.
+
+What:		/sys/class/leds/asus::xbox_logo/
+Date:		November 2026
+Contact:	Marco Scardovi <scardracs@disroot.org>
+Contact:	Denis Benato <denis.benato@linux.dev>
+Description:	Xbox Guide button LED on ROG Xbox Ally / Xbox Ally X
+		(``asus::xbox_logo``). Dynamic Lighting exposes ``effect`` /
+		``effect_index`` and ``speed`` via Ally MCU commands
+		d1 21 (effect+speed) and d1 20 (brightness 0-3). ``enabled``
+		gates the Guide LED without changing the last effect.
+		Present only on Ally devices that advertise Guide LED support
+		(or Xbox Ally DMI).

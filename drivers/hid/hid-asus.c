@@ -22,6 +22,7 @@
 
 #include <linux/acpi.h>
 #include <linux/cleanup.h>
+#include <linux/delay.h>
 #include <linux/dmi.h>
 #include <linux/hid.h>
 #include <linux/module.h>
@@ -68,6 +69,7 @@ MODULE_DESCRIPTION("Asus HID Keyboard and TouchPad");
 #define ASUS_AURA_MAX_EFFECTS		14
 #define ASUS_SLASH_MAX_EFFECTS		16
 #define ASUS_SLASH_INTERVAL_MAX		5
+#define ASUS_XBOX_MAX_EFFECTS		6
 #define ROG_ALLY_MAX_KBD_LEDS		8
 /*
  * AniMe Matrix (USB 0x193b, feature report 0x5e). Packet layout and DMI
@@ -167,8 +169,11 @@ enum asus_pid_193b_kind {
 /* Ally / Xbox Ally MCU reactive mode (not notebook highlight 0x06). */
 #define AURA_EFFECT_ALLY_REACTIVE	0x0e
 
-/* Ally LED power (feature 5a d1 09). */
+/* Ally LED power (feature 5a d1 09) and Xbox Guide LED (OUT 5d d1 20/21). */
 #define ALLY_CMD_SET_LED_POWER		0x09
+#define ALLY_CMD_CHECK_XBOX_LED		0x1b
+#define ALLY_CMD_SET_XBOX_LED_BRIGHTNESS 0x20
+#define ALLY_CMD_SET_XBOX_LED_EFFECT	0x21
 #define ALLY_LED_POWER_BOOT		BIT(0)
 #define ALLY_LED_POWER_AWAKE		BIT(1)
 #define ALLY_LED_POWER_SLEEP		BIT(2)
@@ -343,6 +348,8 @@ struct asus_lamparray_lamp {
 	s32 x;
 	bool keyboard;
 };
+
+struct asus_xbox_led;
 #endif
 
 struct asus_drvdata {
@@ -405,6 +412,7 @@ struct asus_drvdata {
 	u8 lb_direct_buf[ROG_STRIX_LIGHTBAR_BUF_SIZE];
 	bool kbd_direct_valid;
 	bool lb_direct_valid;
+	struct asus_xbox_led *xbox_led;
 	struct hid_device *lamparray_hdev;
 	u8 *lamparray_buf;
 	size_t lamparray_buf_len;
@@ -1840,6 +1848,7 @@ static enum asus_pid_193b_kind asus_classify_pid_193b(struct hid_device *hdev);
 static int asus_init_slash(struct hid_device *hdev);
 static void asus_slash_restore(struct asus_drvdata *drvdata);
 static int asus_init_anime(struct hid_device *hdev);
+static int asus_xbox_led_apply(struct asus_xbox_led *led);
 #else /* !IS_REACHABLE(CONFIG_LEDS_CLASS_DYNAMIC) */
 
 static inline bool asus_dynamic_lighting_supported(struct hid_device *hdev,
@@ -1892,6 +1901,8 @@ static int __maybe_unused asus_resume(struct hid_device *hdev)
 	if (drvdata->has_dldev_kbd || drvdata->has_dldev_lightbar)
 		asus_aura_restore(drvdata);
 	asus_slash_restore(drvdata);
+	if (drvdata->xbox_led)
+		asus_xbox_led_apply(drvdata->xbox_led);
 #endif
 
 	/*
@@ -1917,6 +1928,8 @@ static int __maybe_unused asus_reset_resume(struct hid_device *hdev)
 	if (drvdata->has_dldev_kbd || drvdata->has_dldev_lightbar)
 		asus_aura_restore(drvdata);
 	asus_slash_restore(drvdata);
+	if (drvdata->xbox_led)
+		asus_xbox_led_apply(drvdata->xbox_led);
 #endif
 
 	if (drvdata->tp)
@@ -2693,6 +2706,17 @@ static const struct asus_aura_effect_entry asus_aura_effect_map[] = {
 	{ "flash",		AURA_EFFECT_FLASH,		BIT(12) },
 };
 
+static const struct dmi_system_id asus_xbox_ally_dmi_table[] = {
+	{ .matches = { DMI_MATCH(DMI_BOARD_NAME, "RC74XA") } },
+	{ }
+};
+
+/* ROG Xbox Ally X board (RC74XA). */
+static bool asus_dmi_is_xbox_ally(void)
+{
+	return !!dmi_first_match(asus_xbox_ally_dmi_table);
+}
+
 static bool asus_is_ally(struct asus_drvdata *drvdata)
 {
 	return !!(drvdata->quirks & QUIRK_ROG_ALLY_XPAD);
@@ -2717,6 +2741,8 @@ static unsigned int asus_aura_fill_ally_effects(const char **dst,
 
 	for (i = 0; i < ARRAY_SIZE(ally_effects); i++)
 		dst[n++] = ally_effects[i];
+	if (asus_dmi_is_xbox_ally())
+		dst[n++] = "reactive";
 	if (direct_capable)
 		dst[n++] = "direct";
 
@@ -2766,6 +2792,9 @@ static int asus_aura_lookup_mode(const char *name, u8 *hw_mode)
 static bool asus_aura_hw_mode_known(u8 mode)
 {
 	unsigned int i;
+
+	if (mode == AURA_EFFECT_ALLY_REACTIVE)
+		return asus_dmi_is_xbox_ally();
 
 	for (i = 0; i < ARRAY_SIZE(asus_aura_effect_map); i++) {
 		if (asus_aura_effect_map[i].hw_mode == mode)
@@ -3360,6 +3389,12 @@ static int asus_lamparray_take_control_unlocked(struct asus_drvdata *drvdata)
 		return ret;
 
 	drvdata->lamparray_controlled = true;
+	/*
+	 * Ally X drops MultiUpdate frames until ~60 ms after Control
+	 * autonomous=0 (usbmon on RC72LA). Settle before first MultiUpdate.
+	 */
+	if (asus_is_ally(drvdata))
+		msleep(60);
 	return 0;
 }
 
@@ -4063,6 +4098,268 @@ static int asus_ally_write_led_power(struct asus_drvdata *drvdata, u8 flags)
 	return asus_kbd_set_report(drvdata->hdev, buf, sizeof(buf));
 }
 
+/*
+ * ROG Xbox Ally X (RC74XA) Guide button LED. Separate from the stick rings:
+ * brightness is interrupt OUT 5d d1 20, effect is feature 5a d1 21. Ring
+ * brightness 0 also turns this LED off; callers re-apply after leaving 0.
+ */
+struct asus_xbox_led {
+	struct hid_device *hdev;
+	struct led_classdev_dynamic ldev;
+	const char *effects[ASUS_XBOX_MAX_EFFECTS];
+	struct mutex lock; /* Serializes Guide LED HID reports */
+};
+
+static const struct {
+	const char *name;
+	u8 hw_mode;
+} asus_xbox_effects[] = {
+	{ "static",		AURA_EFFECT_STATIC },
+	{ "breathe",		AURA_EFFECT_BREATHING },
+	{ "rainbow_cycle",	AURA_EFFECT_SPECTRUM_CYCLE },
+	{ "rainbow_wave",	AURA_EFFECT_RAINBOW },
+	{ "pulse",		AURA_EFFECT_PULSE },
+	{ "reactive",		AURA_EFFECT_ALLY_REACTIVE },
+};
+
+static u8 asus_xbox_hw_mode(const struct led_classdev_dynamic *ldev)
+{
+	u8 hw_mode = AURA_EFFECT_STATIC;
+
+	if (ldev->effects && ldev->current_effect < ldev->num_effects)
+		asus_aura_lookup_mode(ldev->effects[ldev->current_effect],
+				      &hw_mode);
+
+	return hw_mode;
+}
+
+static int asus_xbox_led_set_effect_hw(struct asus_xbox_led *led,
+				       u8 effect, u8 speed)
+{
+	u8 buf[FEATURE_KBD_REPORT_SIZE] = {
+		FEATURE_KBD_REPORT_ID, 0xd1, ALLY_CMD_SET_XBOX_LED_EFFECT, 0x02,
+		effect, speed,
+	};
+	int ret;
+
+	guard(mutex)(&led->lock);
+
+	ret = asus_kbd_set_report(led->hdev, buf, sizeof(buf));
+	if (ret < 0)
+		hid_warn(led->hdev, "Xbox LED effect failed: %d\n", ret);
+
+	return ret;
+}
+
+static int asus_xbox_led_set_brightness_hw(struct asus_xbox_led *led,
+					   bool enabled, u8 brightness)
+{
+	u8 buf[FEATURE_KBD_REPORT_SIZE] = {
+		FEATURE_KBD_LED_REPORT_ID1, 0xd1, ALLY_CMD_SET_XBOX_LED_BRIGHTNESS,
+		0x01, enabled ? brightness : 0,
+	};
+	int ret;
+
+	guard(mutex)(&led->lock);
+
+	ret = asus_kbd_set_report(led->hdev, buf, sizeof(buf));
+	if (ret < 0)
+		hid_warn(led->hdev, "Xbox LED brightness failed: %d\n", ret);
+
+	return ret;
+}
+
+static int asus_xbox_led_apply(struct asus_xbox_led *led)
+{
+	int ret;
+
+	if (!led)
+		return 0;
+
+	guard(mutex)(&led->ldev.lock);
+
+	if (led->ldev.enabled) {
+		ret = asus_xbox_led_set_effect_hw(led,
+						  asus_xbox_hw_mode(&led->ldev),
+						  led->ldev.speed);
+		if (ret < 0)
+			return ret;
+	}
+
+	return asus_xbox_led_set_brightness_hw(led, led->ldev.enabled,
+					       led->ldev.cdev.brightness);
+}
+
+static int asus_xbox_led_set_blocking(struct led_classdev *cdev,
+				      enum led_brightness brightness)
+{
+	struct led_classdev_dynamic *ldev = lcdev_to_dldev(cdev);
+	struct asus_xbox_led *led = container_of(ldev, struct asus_xbox_led, ldev);
+	int ret;
+
+	if (brightness > 3)
+		brightness = 3;
+
+	guard(mutex)(&ldev->lock);
+
+	ret = asus_xbox_led_set_brightness_hw(led, ldev->enabled, brightness);
+	if (ret >= 0)
+		cdev->brightness = brightness;
+
+	return ret;
+}
+
+static int asus_xbox_dl_set_effect(struct led_classdev_dynamic *ldev,
+				   unsigned int index)
+{
+	struct asus_xbox_led *led = container_of(ldev, struct asus_xbox_led, ldev);
+	u8 hw_mode;
+	int ret;
+
+	if (index >= ldev->num_effects)
+		return -EINVAL;
+
+	ret = asus_aura_lookup_mode(ldev->effects[index], &hw_mode);
+	if (ret)
+		return ret;
+
+	if (!ldev->enabled)
+		return 0;
+
+	return asus_xbox_led_set_effect_hw(led, hw_mode, ldev->speed);
+}
+
+static int asus_xbox_dl_set_speed(struct led_classdev_dynamic *ldev,
+				  unsigned int speed)
+{
+	struct asus_xbox_led *led = container_of(ldev, struct asus_xbox_led, ldev);
+
+	if (!ldev->enabled)
+		return 0;
+
+	return asus_xbox_led_set_effect_hw(led, asus_xbox_hw_mode(ldev), speed);
+}
+
+static int asus_xbox_dl_set_enabled(struct led_classdev_dynamic *ldev,
+				    bool enabled)
+{
+	struct asus_xbox_led *led = container_of(ldev, struct asus_xbox_led, ldev);
+	int ret;
+
+	if (enabled) {
+		ret = asus_xbox_led_set_effect_hw(led, asus_xbox_hw_mode(ldev),
+						  ldev->speed);
+		if (ret < 0)
+			return ret;
+	}
+
+	return asus_xbox_led_set_brightness_hw(led, enabled,
+					       ldev->cdev.brightness);
+}
+
+static const struct led_dynamic_ops asus_xbox_ops = {
+	.set_effect = asus_xbox_dl_set_effect,
+	.set_speed = asus_xbox_dl_set_speed,
+	.set_enabled = asus_xbox_dl_set_enabled,
+};
+
+static bool asus_check_xbox_led_support(struct hid_device *hdev)
+{
+	u8 *set_buf __free(kfree) = kzalloc(ROG_ALLY_REPORT_SIZE, GFP_KERNEL);
+	u8 *get_buf __free(kfree) = kzalloc(ROG_ALLY_REPORT_SIZE, GFP_KERNEL);
+	int ret;
+
+	if (!set_buf || !get_buf)
+		return false;
+
+	set_buf[0] = FEATURE_KBD_REPORT_ID;
+	set_buf[1] = 0xd1;
+	set_buf[2] = ALLY_CMD_CHECK_XBOX_LED;
+	set_buf[3] = 0x03;
+
+	ret = hid_hw_raw_request(hdev, FEATURE_KBD_REPORT_ID, set_buf,
+				 ROG_ALLY_REPORT_SIZE, HID_FEATURE_REPORT,
+				 HID_REQ_SET_REPORT);
+	if (ret < 0)
+		return false;
+
+	usleep_range(5000, 10000);
+
+	get_buf[0] = FEATURE_KBD_REPORT_ID;
+	ret = hid_hw_raw_request(hdev, FEATURE_KBD_REPORT_ID, get_buf,
+				 ROG_ALLY_REPORT_SIZE, HID_FEATURE_REPORT,
+				 HID_REQ_GET_REPORT);
+	if (ret < 0)
+		return false;
+
+	return get_buf[1] == 0xd1 &&
+	       get_buf[2] == ALLY_CMD_CHECK_XBOX_LED &&
+	       (get_buf[5] & 0x08);
+}
+
+static int asus_init_xbox_led(struct hid_device *hdev)
+{
+	struct asus_drvdata *drvdata = hid_get_drvdata(hdev);
+	struct asus_xbox_led *led;
+	unsigned int i, n = 0;
+	int ret;
+
+	if (!asus_is_ally(drvdata))
+		return 0;
+
+	if (!asus_check_xbox_led_support(hdev) && !asus_dmi_is_xbox_ally())
+		return 0;
+
+	led = devm_kzalloc_obj(&hdev->dev, *led);
+	if (!led)
+		return -ENOMEM;
+
+	BUILD_BUG_ON(ARRAY_SIZE(asus_xbox_effects) > ASUS_XBOX_MAX_EFFECTS);
+
+	led->hdev = hdev;
+	mutex_init(&led->lock);
+
+	for (i = 0; i < ARRAY_SIZE(asus_xbox_effects); i++) {
+		if (!strcmp(asus_xbox_effects[i].name, "reactive") &&
+		    !asus_dmi_is_xbox_ally())
+			continue;
+		led->effects[n++] = asus_xbox_effects[i].name;
+	}
+
+	led->ldev.cdev.name = "asus::xbox_logo";
+	led->ldev.cdev.max_brightness = 3;
+	led->ldev.cdev.brightness = 3;
+	led->ldev.cdev.brightness_set_blocking = asus_xbox_led_set_blocking;
+	led->ldev.ops = &asus_xbox_ops;
+	led->ldev.driver_data = drvdata;
+	led->ldev.zone_type = "logo";
+	led->ldev.led_count = 1;
+	led->ldev.effects = (const char * const *)led->effects;
+	led->ldev.num_effects = n;
+	led->ldev.current_effect = 0;
+	led->ldev.speed = 0x08;
+	led->ldev.speed_min = 0;
+	led->ldev.speed_max = 255;
+	led->ldev.enabled = true;
+
+	ret = devm_led_classdev_dynamic_register(&hdev->dev, &led->ldev);
+	if (ret) {
+		hid_err(hdev, "Failed to register Xbox logo LED: %d\n", ret);
+		return ret;
+	}
+
+	/*
+	 * RC74XA defaults leave the Guide LED gated off after the power-on
+	 * flash. 0xff matches Armoury Crate / ally_module (zone bit mapping
+	 * of the logo is not isolated).
+	 */
+	asus_ally_write_led_power(drvdata, 0xff);
+	asus_xbox_led_apply(led);
+	drvdata->xbox_led = led;
+	hid_info(hdev, "Registered Xbox Guide Dynamic Lighting: asus::xbox_logo\n");
+	return 0;
+}
+
 static int asus_aura_write_power_unlocked(struct asus_drvdata *drvdata,
 					  u8 kbd_logo, u8 lightbar,
 					  u8 lid, u8 rear)
@@ -4109,12 +4406,19 @@ static int asus_aura_sync_power(struct asus_drvdata *drvdata,
 	if (asus_is_ally(drvdata)) {
 		u8 flags = 0;
 
-		if (drvdata->kbd_power_on)
+		if (drvdata->kbd_power_on) {
 			flags = asus_aura_map_power_bits(drvdata->kbd_power_states,
 							 ALLY_LED_POWER_BOOT,
 							 ALLY_LED_POWER_AWAKE,
 							 ALLY_LED_POWER_SLEEP,
 							 ALLY_LED_POWER_SHUTDOWN);
+			/*
+			 * Guide LED lives in the high nibble. OR it in so a
+			 * requested ring mask (including 0) is preserved.
+			 */
+			if (drvdata->xbox_led)
+				flags |= 0xf0;
+		}
 		ret = asus_ally_write_led_power(drvdata, flags);
 		goto done;
 	}
@@ -4310,6 +4614,12 @@ static int asus_aura_brightness_set_blocking(struct led_classdev *cdev,
 			brightness = 3;
 		asus_kbd_set_brightness(drvdata->hdev, brightness);
 		drvdata->kbd_backlight_brightness = brightness;
+		/*
+		 * On Xbox Ally X, ring brightness 0 also extinguishes the
+		 * Guide LED. Re-apply its level when the rings leave 0.
+		 */
+		if (drvdata->xbox_led && brightness > 0)
+			asus_xbox_led_apply(drvdata->xbox_led);
 
 		/*
 		 * Backlight report ba c5 c4 can leave the MCU on a default
@@ -4652,6 +4962,10 @@ static int asus_init_dynamic_lighting(struct hid_device *hdev)
 		asus_kbd_set_brightness(hdev, 3);
 		asus_aura_sync_power(drvdata, &drvdata->dldev_kbd, true,
 				     DL_POWER_STATE_ALL);
+		ret = asus_init_xbox_led(hdev);
+		if (ret < 0)
+			hid_warn(hdev, "Failed to initialize Xbox Guide LED: %d\n",
+				 ret);
 	}
 
 	if (drvdata->boot_effect_valid &&
@@ -5592,6 +5906,12 @@ static void asus_unregister_dynamic_lighting(struct hid_device *hdev)
 {
 	struct asus_drvdata *drvdata = hid_get_drvdata(hdev);
 
+	if (drvdata->xbox_led) {
+		struct asus_xbox_led *led = drvdata->xbox_led;
+
+		drvdata->xbox_led = NULL;
+		devm_led_classdev_dynamic_unregister(&hdev->dev, &led->ldev);
+	}
 	if (drvdata->has_dldev_anime) {
 		drvdata->has_dldev_anime = false;
 		devm_led_classdev_dynamic_unregister(&hdev->dev,
