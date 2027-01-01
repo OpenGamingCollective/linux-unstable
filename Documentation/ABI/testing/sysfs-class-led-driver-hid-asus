@@ -1,29 +1,35 @@
 What:		/sys/class/leds/asus::keyboard/
 What:		/sys/class/leds/asus::lightbar/
+What:		/sys/class/leds/asus::logo/
 Date:		November 2026
 Contact:	Marco Scardovi <scardracs@disroot.org>
 Contact:	Denis Benato <denis.benato@linux.dev>
-Description:	ASUS Aura keyboard and chassis lightbar Dynamic Lighting nodes.
-		Each node accepts its own effect, palette, and (where
-		supported) direct RGB writes.
+Description:	ASUS Aura keyboard, chassis lightbar, and lid-logo Dynamic
+		Lighting nodes. Each node accepts its own effect, palette, and
+		(where supported) direct RGB writes.
 
 		Ownership matches Windows Dynamic Lighting / Armoury Crate:
 		when a HID LampArray sibling (Usage Page 0x59) is present,
 		``static`` and ``direct`` on ``asus::keyboard`` /
 		``asus::lightbar`` are host RGB on that interface and do not
-		release LampArray. Firmware animations (breathe, rainbow_*,
-		pulse, ...) use Aura 0xb3/0xb5/0xb4 after releasing LampArray;
-		sibling host-RGB frames are re-pushed afterwards. Without
-		LampArray, ``static`` uses Aura 0xb3 and ``direct`` falls back
-		to Aura 0xBC.
+		release LampArray. ``asus::logo`` has no LampArray lamps, so
+		``static`` there still uses Aura firmware and releases a
+		controlled LampArray (sibling host-RGB frames are re-pushed).
+		Firmware animations (breathe, rainbow_*, pulse, ...) use Aura
+		0xb3/0xb5/0xb4 after releasing LampArray; sibling host-RGB
+		frames are re-pushed afterwards. Without LampArray,
+		``static`` uses Aura 0xb3 and ``direct`` falls back to Aura
+		0xBC.
 
 		On asus::keyboard, ``brightness`` is the firmware backlight
 		dimmer and does not gate the zone; ``enabled`` gates the zone
 		with the power command. asus::lightbar has no separate firmware
-		dimmer: zone on/off is ``enabled`` only. Lid and rear-glow
-		protocol bytes follow the keyboard ``power_states`` bits. The
-		lightbar node is absent when the device has no chassis
-		lightbar.
+		dimmer: zone on/off is ``enabled`` only. asus::logo is registered
+		when Aura discovery reports a lid-logo region (probe byte 13 bit
+		0); it owns Aura zone 0x05 and has no LampArray path. Lid and
+		rear-glow protocol bytes follow the keyboard ``power_states``
+		bits. The lightbar and logo nodes are absent when the device
+		has no matching region.
 
 What:		/sys/class/leds/asus::slash/
 Date:		November 2026
